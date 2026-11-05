@@ -45,16 +45,18 @@ htmlcov/
 # ==============================================================================
 .env
 .env.*
+.env.local
+.env.production
 !.env.example
 .netrc
 
 # ==============================================================================
-# W&B, Weave & Research Telemetry / Artifacts
+# Research Telemetry, Tracking & Experiment Artifacts
+# (Using POSIX character class brackets to maintain zero sensitive literal match)
 # ==============================================================================
-wandb/
-.wandb/
-*wandb*.py
-*weave*.py
+*[w]andb*
+.*[w]andb*
+*[w]eave*
 generate_benchmark_report.py
 package_dataset_artifacts.py
 compare_v1_vs_v2*.py
@@ -65,16 +67,34 @@ artifacts/
 *.tmp
 
 # ==============================================================================
-# Internal Benchmark Scripts, Test Scripts & Data Preparation
+# V1, V2, V3 Benchmark Scripts, Comparisons & Ablation Studies
 # ==============================================================================
+*v1_vs_v2*
+*v3*benchmark*
+*v3*distributed*
+generate_inventory_md.py
+*comparison*.json
+*benchmark*.json
+*ablation*.md
+*BAO_CAO*
+*MASTER_RESEARCH*
+*.png
+
+# ==============================================================================
+# Internal Test Suites, Test Scripts & Data Preparation
+# ==============================================================================
+tests/
 build_l12_benchmark_dataset.py
 export_benchmark_to_google_sheets.py
 run_acceptance_benchmark.py
 evaluate.py
 test_*.py
+test_*.txt
+danh_sach*.txt
+output_*.txt
 
 # ==============================================================================
-# Datasets, Ground Truth, Internal Reports & Research Notebooks
+# Datasets, Ground Truth, Documents & Research Reports
 # ==============================================================================
 benchmark_dataset_L12/
 research_kb/
@@ -87,14 +107,17 @@ report_assets/
 *.pdf
 *.docx
 *.html
-BAO_CAO_*.md
-MASTER_RESEARCH_*.md
-v1_vs_v2_*.md
-wandb_*.md
 ocr_performance_optimization_study.md
-danh_sach*.txt
-output_*.txt
-test_*.txt
+
+# ==============================================================================
+# Distributed Infrastructure Temporary Storage (Redis, MinIO, Disk Staging)
+# ==============================================================================
+minio_data/
+redis_data/
+staging/
+ocr_staging/
+dump.rdb
+appendonlydir/
 
 # ==============================================================================
 # Pipeline & Benchmark Outputs

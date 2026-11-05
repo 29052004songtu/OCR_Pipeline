@@ -46,6 +46,33 @@ from ocr_pipeline.geometry import crop_and_fix_orientation
 from ocr_pipeline.filters import filter_heuristic_boxes, sort_polygons_reading_order
 from ocr_pipeline.postprocessor import clean_repeated_prediction, viet_char_ratio
 
+import asyncio
+from distributed.client import DistributedOcrClient
+from distributed.config import get_settings
+
+
+def check_cluster_health_sync() -> Dict[str, Any]:
+    """Kiểm tra tình trạng hoạt động thực tế của cụm phân tán V3 (Redis, MinIO, 3 Workers)."""
+    try:
+        client = DistributedOcrClient()
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            return loop.run_until_complete(client.check_health())
+        finally:
+            loop.close()
+    except Exception as e:
+        return {
+            "redis": {"online": False, "error": str(e), "latency_ms": 0.0},
+            "minio": {"online": False, "error": str(e), "buckets": []},
+            "workers": {
+                "splitter": {"online": False, "count": 0},
+                "ocr": {"online": False, "count": 0},
+                "postprocess": {"online": False, "count": 0},
+            },
+            "cluster_ready": False,
+        }
+
 
 # ==============================================================================
 # CẤU HÌNH TRANG STREAMLIT
@@ -345,9 +372,74 @@ def main():
     hw_info = get_live_hardware_metrics()
 
     # --------------------------------------------------------------------------
-    # SIDEBAR: GIÁM SÁT HỆ THỐNG PHẦN CỨNG (AUTO-PROFILING)
+    # SIDEBAR: CHẾ ĐỘ THỰC THI & GIÁM SÁT HỆ THỐNG
     # --------------------------------------------------------------------------
     with st.sidebar:
+        st.header("⚙️ Chế độ Thực thi")
+        engine_mode = st.radio(
+            "Lựa chọn Engine xử lý:",
+            [
+                "⚡ Chế độ Trực tiếp (Standalone Local Engine)",
+                "🚀 Chế độ Phân tán 3-Workers (Distributed Redis Streams + MinIO V3)"
+            ],
+            index=0,
+            help=(
+                "⚡ Chế độ Trực tiếp: Xử lý tức thì in-memory trên cùng tiến trình Web (không cần cụm phân tán).\n\n"
+                "🚀 Chế độ Phân tán: Đẩy tác vụ qua cụm 3 Workers (Splitter -> OCR Engine -> Postprocessor) "
+                "đồng bộ hóa bằng Redis Streams và MinIO Storage."
+            )
+        )
+
+        is_distributed_mode = (engine_mode == "🚀 Chế độ Phân tán 3-Workers (Distributed Redis Streams + MinIO V3)")
+
+        if is_distributed_mode:
+            st.markdown("---")
+            st.subheader("📡 Trạng Thái Cụm Phân Tán V3")
+            cluster_st = check_cluster_health_sync()
+
+            r_ok = cluster_st["redis"]["online"]
+            m_ok = cluster_st["minio"]["online"]
+            w_split = cluster_st["workers"]["splitter"]["online"]
+            w_ocr = cluster_st["workers"]["ocr"]["online"]
+            w_post = cluster_st["workers"]["postprocess"]["online"]
+
+            col_s1, col_s2 = st.columns(2)
+            with col_s1:
+                st.markdown(f"**Redis Broker:** {'🟢 Online' if r_ok else '🔴 Offline'}")
+                st.markdown(f"**W1 (Splitter):** {'🟢 Online' if w_split else '🔴 Offline'}")
+                st.markdown(f"**W3 (Postproc):** {'🟢 Online' if w_post else '🔴 Offline'}")
+            with col_s2:
+                st.markdown(f"**MinIO Store:** {'🟢 Online' if m_ok else '🔴 Offline'}")
+                st.markdown(f"**W2 (OCR Engine):** {'🟢 Online' if w_ocr else '🔴 Offline'}")
+
+            col_b1, col_b2 = st.columns(2)
+            with col_b1:
+                if st.button("🔄 Làm mới", use_container_width=True):
+                    st.rerun()
+            with col_b2:
+                if st.button("🧹 Dọn hàng đợi", use_container_width=True, help="Xóa sạch các tác vụ cũ đang xếp hàng trong Redis và thư mục tạm để chạy lại từ đầu"):
+                    try:
+                        async def _do_purge():
+                            from distributed.client import DistributedOcrClient
+                            client = DistributedOcrClient()
+                            res = await client.purge_queues_and_jobs()
+                            await client.coordinator.close()
+                            return res
+                        purge_res = asyncio.run(_do_purge())
+                        st.session_state.clear()
+                        st.toast(f"🧹 Đã dọn sạch {purge_res.get('deleted_jobs', 0)} jobs và hàng đợi Redis!", icon="✅")
+                        st.rerun()
+                    except Exception as p_err:
+                        st.error(f"Lỗi khi dọn hàng đợi: {p_err}")
+
+            if not cluster_st["cluster_ready"]:
+                st.warning(
+                    "⚠️ Cụm chưa sẵn sàng đầy đủ. Vui lòng đảm bảo:\n"
+                    "1. Hạ tầng Docker đã bật: `docker compose up -d`\n"
+                    "2. 3 Workers đã chạy: `python run_workers.py`"
+                )
+
+        st.markdown("---")
         st.header("🖥️ Giám Sát Phần Cứng")
         st.markdown(f"**CPU Model:** `{hw_info['cpu_model']}`")
         hw_prof = hw_info["hw_profile"]
@@ -363,8 +455,10 @@ def main():
             st.success("Đã giải phóng bộ nhớ đệm!")
             st.rerun()
 
-    # Nạp pipeline từ cache
-    pipeline = load_cached_pipeline(render_scale=render_scale)
+    # Nạp pipeline từ cache nếu chạy ở Chế độ Trực tiếp
+    pipeline = None
+    if not is_distributed_mode:
+        pipeline = load_cached_pipeline(render_scale=render_scale)
 
     # --------------------------------------------------------------------------
     # KHU VỰC TẢI LÊN TÀI LIỆU (UPLOAD SECTION)
@@ -429,93 +523,207 @@ def main():
             run_btn = st.button("🚀 Bắt đầu Nhận diện OCR & Xuất Bản Kết Quả", type="primary", use_container_width=True)
 
             if run_btn:
-                progress_bar = st.progress(0.0)
-                status_box = st.status(f"🚀 Bắt đầu xử lý {total_items} trang/ảnh...", expanded=True)
+                if not is_distributed_mode:
+                    # 1. Chạy Trực Tiếp (Standalone)
+                    progress_bar = st.progress(0.0)
+                    status_box = st.status(f"🚀 [Trực tiếp] Bắt đầu xử lý {total_items} trang/ảnh...", expanded=True)
 
-                results_list = []
-                wall_clock_start = time.time()
-                current_item = 0
+                    results_list = []
+                    wall_clock_start = time.time()
+                    current_item = 0
 
-                # 1. Xử lý các trang PDF
-                if pdf_doc is not None and pdf_page_count > 0:
-                    for p_idx in range(start_p - 1, end_p):
-                        current_item += 1
-                        page_num_actual = p_idx + 1
-                        page_label = f"Trang {page_num_actual}"
-                        status_box.update(label=f"🔄 Đang xử lý [{current_item}/{total_items}]: {page_label}...", state="running")
+                    # 1.1 Xử lý các trang PDF
+                    if pdf_doc is not None and pdf_page_count > 0:
+                        for p_idx in range(start_p - 1, end_p):
+                            current_item += 1
+                            page_num_actual = p_idx + 1
+                            page_label = f"Trang {page_num_actual}"
+                            status_box.update(label=f"🔄 Đang xử lý [{current_item}/{total_items}]: {page_label}...", state="running")
 
-                        page_obj = pdf_doc[p_idx]
-                        bitmap = page_obj.render(scale=render_scale)
-                        bgr_img = bitmap.to_numpy()
+                            page_obj = pdf_doc[p_idx]
+                            bitmap = page_obj.render(scale=render_scale)
+                            bgr_img = bitmap.to_numpy()
 
-                        res = process_single_page_in_memory(pipeline, bgr_img, page_identifier=page_label)
-                        res["page_num"] = page_num_actual
-                        bitmap.close()
-                        results_list.append(res)
-
-                        pct = current_item / total_items
-                        progress_bar.progress(pct)
-                        status_box.write(f"✅ Hoàn tất **{page_label}** trong **{res['total_time']:.2f}s** ({res['num_boxes']} vùng chữ, {len(res['figures'])} hình ảnh).")
-
-                    pdf_doc.close()
-
-                # 2. Xử lý các file ảnh tải lên
-                if img_files:
-                    for f_idx, f in enumerate(img_files, start=1):
-                        current_item += 1
-                        status_box.update(label=f"🔄 Đang xử lý [{current_item}/{total_items}]: {f.name}...", state="running")
-
-                        raw_bytes = f.getvalue() if hasattr(f, "getvalue") else f.read()
-                        file_bytes = np.asarray(bytearray(raw_bytes), dtype=np.uint8)
-                        bgr_img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
-
-                        if bgr_img is not None:
-                            page_label = Path(f.name).stem
                             res = process_single_page_in_memory(pipeline, bgr_img, page_identifier=page_label)
-                            res["page_num"] = f_idx
+                            res["page_num"] = page_num_actual
+                            bitmap.close()
                             results_list.append(res)
-                            status_box.write(f"✅ Hoàn tất **{f.name}** trong **{res['total_time']:.2f}s** ({res['num_boxes']} vùng chữ, {len(res['figures'])} hình ảnh).")
-                        else:
-                            status_box.write(f"⚠️ Không thể giải mã ảnh: **{f.name}**")
 
-                        pct = current_item / total_items
-                        progress_bar.progress(pct)
+                            pct = current_item / total_items
+                            progress_bar.progress(pct)
+                            status_box.write(f"✅ Hoàn tất **{page_label}** trong **{res['total_time']:.2f}s** ({res['num_boxes']} vùng chữ, {len(res['figures'])} hình ảnh).")
 
-                wall_clock_total = time.time() - wall_clock_start
-                status_box.update(label=f"🎉 Hoàn thành nhận diện toàn bộ {total_items} mục trong {wall_clock_total:.2f}s!", state="complete", expanded=False)
+                        pdf_doc.close()
 
-                # Xác định tên tài liệu
-                if pdf_files:
-                    doc_stem = Path(pdf_files[0].name).stem
-                elif img_files:
-                    doc_stem = Path(img_files[0].name).stem if len(img_files) == 1 else f"batch_images_{int(time.time())}"
+                    # 1.2 Xử lý các file ảnh tải lên
+                    if img_files:
+                        for f_idx, f in enumerate(img_files, start=1):
+                            current_item += 1
+                            status_box.update(label=f"🔄 Đang xử lý [{current_item}/{total_items}]: {f.name}...", state="running")
+
+                            raw_bytes = f.getvalue() if hasattr(f, "getvalue") else f.read()
+                            file_bytes = np.asarray(bytearray(raw_bytes), dtype=np.uint8)
+                            bgr_img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+
+                            if bgr_img is not None:
+                                page_label = Path(f.name).stem
+                                res = process_single_page_in_memory(pipeline, bgr_img, page_identifier=page_label)
+                                res["page_num"] = f_idx
+                                results_list.append(res)
+                                status_box.write(f"✅ Hoàn tất **{f.name}** trong **{res['total_time']:.2f}s** ({res['num_boxes']} vùng chữ, {len(res['figures'])} hình ảnh).")
+                            else:
+                                status_box.write(f"⚠️ Không thể giải mã ảnh: **{f.name}**")
+
+                            pct = current_item / total_items
+                            progress_bar.progress(pct)
+
+                    wall_clock_total = time.time() - wall_clock_start
+                    status_box.update(label=f"🎉 Hoàn thành nhận diện toàn bộ {total_items} mục trong {wall_clock_total:.2f}s!", state="complete", expanded=False)
+
+                    # Xác định tên tài liệu
+                    if pdf_files:
+                        doc_stem = Path(pdf_files[0].name).stem
+                    elif img_files:
+                        doc_stem = Path(img_files[0].name).stem if len(img_files) == 1 else f"batch_images_{int(time.time())}"
+                    else:
+                        doc_stem = "ocr_document"
+
+                    # Xuất cấu trúc thư mục 5 phần chuẩn hóa vào thư mục kết quả
+                    output_base_dir = os.getenv("OCR_OUTPUT_DIR", "output")
+                    doc_export_dir = export_document_results(
+                        doc_name=doc_stem,
+                        pages_data=results_list,
+                        output_dir=output_base_dir,
+                        telemetry_summary={
+                            "total_pages": len(results_list),
+                            "total_time": wall_clock_total,
+                            "avg_time_per_page": wall_clock_total / max(len(results_list), 1),
+                            "throughput_ppm": (len(results_list) / max(wall_clock_total, 1e-6)) * 60.0
+                        }
+                    )
+
+                    # Nén sẵn buffer ZIP trên RAM
+                    zip_buffer = create_zip_archive(doc_export_dir)
+                    zip_bytes = zip_buffer.getvalue() if hasattr(zip_buffer, "getvalue") else zip_buffer.read()
+
+                    # Lưu vào session_state
+                    st.session_state["ocr_results"] = results_list
+                    st.session_state["wall_clock_total"] = wall_clock_total
+                    st.session_state["doc_stem"] = doc_stem
+                    st.session_state["doc_export_dir"] = f"./output/{doc_stem}"
+                    st.session_state["zip_bytes"] = zip_bytes
+                    st.session_state["distributed_meta"] = {"is_distributed": False}
+
                 else:
-                    doc_stem = "ocr_document"
+                    # 2. Chạy Phân Tán V3 (Distributed Redis Streams + MinIO)
+                    cluster_st = check_cluster_health_sync()
+                    if not cluster_st["redis"]["online"] or not cluster_st["minio"]["online"]:
+                        st.error("❌ Không thể kết nối tới Redis (6379) hoặc MinIO (9000). Vui lòng đảm bảo cụm Docker đã chạy: `docker compose up -d` và `python run_workers.py`.")
+                        st.stop()
 
-                # Xuất cấu trúc thư mục 5 phần chuẩn hóa vào thư mục kết quả
-                output_base_dir = os.getenv("OCR_OUTPUT_DIR", "output")
-                doc_export_dir = export_document_results(
-                    doc_name=doc_stem,
-                    pages_data=results_list,
-                    output_dir=output_base_dir,
-                    telemetry_summary={
-                        "total_pages": len(results_list),
-                        "total_time": wall_clock_total,
-                        "avg_time_per_page": wall_clock_total / max(len(results_list), 1),
-                        "throughput_ppm": (len(results_list) / max(wall_clock_total, 1e-6)) * 60.0
-                    }
-                )
+                    status_box = st.status(f"🚀 [Phân tán V3] Đang điều phối {len(uploaded_files)} tệp vào cụm 3 Workers...", expanded=True)
+                    progress_bar = st.progress(0.0)
 
-                # Nén sẵn buffer ZIP trên RAM
-                zip_buffer = create_zip_archive(doc_export_dir)
-                zip_bytes = zip_buffer.getvalue() if hasattr(zip_buffer, "getvalue") else zip_buffer.read()
+                    client = DistributedOcrClient()
+                    submitted_jobs = []
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
 
-                # Lưu vào session_state
-                st.session_state["ocr_results"] = results_list
-                st.session_state["wall_clock_total"] = wall_clock_total
-                st.session_state["doc_stem"] = doc_stem
-                st.session_state["doc_export_dir"] = str(doc_export_dir)
-                st.session_state["zip_bytes"] = zip_bytes
+                    pages_spec_val = "all"
+                    if pdf_files and page_scope == "Chọn khoảng trang" and total_pdf_pages > 1:
+                        pages_spec_val = f"{start_p}-{end_p}"
+
+                    try:
+                        # 2.1 Multi-Request Concurrent Submission
+                        for up_file in uploaded_files:
+                            raw_data = up_file.getvalue() if hasattr(up_file, "getvalue") else up_file.read()
+                            is_pdf = up_file.name.lower().endswith(".pdf")
+                            spec = pages_spec_val if is_pdf else "all"
+
+                            req_id = loop.run_until_complete(
+                                client.submit_document(
+                                    document_input=raw_data,
+                                    document_name=up_file.name,
+                                    pages_spec=spec,
+                                    render_scale=render_scale,
+                                    save_figures=True,
+                                    create_zip=True,
+                                )
+                            )
+                            submitted_jobs.append({
+                                "file_name": up_file.name,
+                                "stem": Path(up_file.name).stem,
+                                "req_id": req_id,
+                                "is_pdf": is_pdf,
+                            })
+                            status_box.write(f"📤 Đã tải lên MinIO & phát lệnh: **{up_file.name}** ➔ Request ID: `{req_id}`")
+
+                        # 2.2 Real-time Polling qua Redis Streams & Hash job:{req_id}
+                        wall_clock_start = time.time()
+                        completed_reqs = set()
+                        total_jobs = len(submitted_jobs)
+
+                        while len(completed_reqs) < total_jobs:
+                            time.sleep(0.35)
+                            overall_pct = 0.0
+                            for job in submitted_jobs:
+                                r_id = job["req_id"]
+                                if r_id in completed_reqs:
+                                    overall_pct += 1.0 / total_jobs
+                                    continue
+
+                                st_info = loop.run_until_complete(client.poll_job_status(r_id))
+                                overall_pct += (st_info["percent"] / total_jobs)
+
+                                if st_info["completed"]:
+                                    if st_info["stage"] == "FAILED":
+                                        status_box.write(f"❌ Tệp **{job['file_name']}** thất bại: {st_info.get('error')}")
+                                    else:
+                                        status_box.write(f"✅ Hoàn tất **{job['file_name']}** qua 3 Workers ({st_info['completed_pages']} trang)!")
+                                    completed_reqs.add(r_id)
+                                else:
+                                    status_box.update(label=f"🔄 [{len(completed_reqs)}/{total_jobs}] {job['file_name']}: {st_info['stage_display']}", state="running")
+
+                            progress_bar.progress(min(0.99, max(0.05, overall_pct)))
+
+                        progress_bar.progress(1.0)
+                        wall_clock_total = time.time() - wall_clock_start
+                        status_box.update(label=f"🎉 Hoàn thành nhận diện toàn bộ {total_jobs} tệp trong {wall_clock_total:.2f}s!", state="complete", expanded=False)
+
+                        # 2.3 Thu thập kết quả hiển thị cho tài liệu chính
+                        primary_job = submitted_jobs[0]
+                        fetched_res = client.fetch_job_result_in_memory(primary_job["req_id"])
+
+                        # Đồng thời lưu artifacts về thư mục output cục bộ
+                        output_base_dir = os.getenv("OCR_OUTPUT_DIR", "output")
+                        for job in submitted_jobs:
+                            try:
+                                client.download_job_artifacts(job["req_id"], output_base_dir, doc_stem=job["stem"])
+                            except Exception:
+                                pass
+
+                        results_list = fetched_res["pages"]
+                        zip_bytes = fetched_res.get("zip_bytes")
+                        doc_stem = primary_job["stem"]
+                        display_export_dir = f"./output/{doc_stem}"
+
+                        st.session_state["ocr_results"] = results_list
+                        st.session_state["wall_clock_total"] = wall_clock_total
+                        st.session_state["doc_stem"] = doc_stem
+                        st.session_state["doc_export_dir"] = display_export_dir
+                        st.session_state["zip_bytes"] = zip_bytes
+                        st.session_state["distributed_meta"] = {
+                            "is_distributed": True,
+                            "req_id": primary_job["req_id"],
+                            "urls": fetched_res["urls"],
+                            "summary": fetched_res["summary"],
+                            "stages_latency_summary_ms": fetched_res["summary"].get("stages_latency_summary_ms", {}),
+                            "all_jobs": submitted_jobs
+                        }
+
+                    finally:
+                        loop.run_until_complete(client.close())
+                        loop.close()
 
     # --------------------------------------------------------------------------
     # HIỂN THỊ KẾT QUẢ KHI ĐÃ CÓ TRONG SESSION STATE
@@ -604,15 +812,52 @@ def main():
             )
 
         # ----------------------------------------------------------------------
+        # ĐỘ TRỄ 3-WORKERS & ĐƯỜNG DẪN MINIO NẾU CHẠY CHẾ ĐỘ PHÂN TÁN
+        # ----------------------------------------------------------------------
+        dist_meta = st.session_state.get("distributed_meta", {})
+        if dist_meta.get("is_distributed"):
+            stages = dist_meta.get("stages_latency_summary_ms", {})
+            st.markdown("#### 🚀 Độ Trễ Từng Công Đoạn Của Cụm 3 Workers (Stages Latency)")
+            col_w1, col_w2, col_w3, col_w4, col_w5 = st.columns(5)
+            with col_w1:
+                st.metric("⚡ W1: Splitter", f"{stages.get('total_splitter_ms', 0.0):.1f} ms", delta="Decomposition")
+            with col_w2:
+                st.metric("🧠 W2: DocLayout", f"{stages.get('total_layout_ms', 0.0):.1f} ms", delta="PP-DocLayout-S")
+            with col_w3:
+                st.metric("🔍 W2: Text Det", f"{stages.get('total_detection_ms', stages.get('total_det_ms', 0.0)):.1f} ms", delta="PP-OCRv6 Text")
+            with col_w4:
+                st.metric("🔤 W2: VietOCR", f"{stages.get('total_recognition_ms', stages.get('total_rec_ms', 0.0)):.1f} ms", delta="Seq2Seq Rec")
+            with col_w5:
+                st.metric("📦 W3: Postproc", f"{stages.get('total_postprocess_ms', 0.0):.1f} ms", delta="MinIO & Zip")
+
+            urls = dist_meta.get("urls", {})
+            st.markdown("#### 🌐 Đường Dẫn Tải Trực Tiếp Từ MinIO Storage (AWS SigV4 Presigned URLs - Hạn 24 Giờ)")
+            col_u1, col_u2, col_u3 = st.columns(3)
+            with col_u1:
+                if urls.get("full_text_url"):
+                    st.link_button("📄 Tải Toàn Bộ Văn Bản (MinIO TXT)", urls["full_text_url"], use_container_width=True)
+            with col_u2:
+                if urls.get("telemetry_json_url"):
+                    st.link_button("📊 Tải Báo Cáo Telemetry (MinIO JSON)", urls["telemetry_json_url"], use_container_width=True)
+            with col_u3:
+                if urls.get("complete_zip_url"):
+                    st.link_button("📦 Tải Trọn Bộ ZIP (MinIO ZIP)", urls["complete_zip_url"], use_container_width=True)
+
+        # ----------------------------------------------------------------------
         # KHU VỰC XUẤT BẢN CẤU TRÚC THƯ MỤC & TẢI TRỌN BỘ KẾT QUẢ (ZIP)
         # ----------------------------------------------------------------------
         st.markdown("---")
-        st.header("📦 Xuất Bản Chuẩn Hóa & Tải Trọn Bộ Kết Quả (Structured Export & ZIP)")
+        st.header("📦 Xuất Bản Chuẩn Hóa & Tải Trọn Bộ Kết QuẢ (Structured Export & ZIP)")
 
         col_box1, col_box2 = st.columns([1, 1], gap="medium")
         with col_box1:
-            st.markdown(f"**Cấu trúc thư mục kết quả trên đĩa:** `{doc_export_dir}`")
-            tree_text = get_export_structure_tree(doc_export_dir)
+            display_dir_show = f"./output/{doc_stem}"
+            st.markdown(f"**Cấu trúc thư mục kết quả trên đĩa:** `{display_dir_show}`")
+            local_tree_path = Path("output") / doc_stem
+            if local_tree_path.exists():
+                tree_text = get_export_structure_tree(local_tree_path)
+            else:
+                tree_text = get_export_structure_tree(Path(doc_export_dir))
             st.code(tree_text, language="text")
 
         with col_box2:

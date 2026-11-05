@@ -14,6 +14,8 @@ import os
 import sys
 import time
 import argparse
+import asyncio
+import json
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional
 
@@ -203,7 +205,167 @@ def process_single_file(
             create_zip_archive(doc_out_dir, zip_target)
             print(f"📦 Đã đóng gói ZIP: {zip_target} ({zip_target.stat().st_size / 1024:.1f} KB)")
 
-    return doc_info
+def render_terminal_progress(percent: float, message: str, bar_len: int = 24):
+    """Vẽ thanh tiến trình thời gian thực trên 1 dòng đơn Terminal."""
+    pct = max(0.0, min(1.0, percent))
+    filled = int(bar_len * pct)
+    bar = "█" * filled + "░" * (bar_len - filled)
+    pct_str = f"{int(pct * 100):3d}%"
+    msg_cut = (message[:55] + "...") if len(message) > 58 else message
+    sys.stdout.write(f"\r  [{bar}] {pct_str} | {msg_cut:<58}")
+    sys.stdout.flush()
+
+
+async def run_distributed_pipeline(
+    files_to_process: List[Path],
+    output_dir: Path,
+    args: argparse.Namespace
+) -> List[Dict[str, Any]]:
+    """Thực thi pipeline theo Chế độ Phân tán 3-Workers (Redis Streams + MinIO + Disk Staging)."""
+    from distributed.client import DistributedOcrClient
+    from distributed.config import get_settings
+
+    settings = get_settings()
+    client = DistributedOcrClient(settings=settings)
+
+    print("=" * 66)
+    print("🚀 VIETNAMESE OCR V3 - CHẾ ĐỘ PHÂN TÁN 3-WORKERS (DISTRIBUTED)")
+    print("=" * 66)
+    print(f"📡 Redis Stream Coordinator : {settings.redis_host}:{settings.redis_port}")
+    print(f"🪣 MinIO Storage Endpoint   : {settings.minio_internal_endpoint}")
+    print(f"📂 Thư mục xuất kết quả     : {output_dir.resolve()}")
+    if args.pages:
+        print(f"📄 Phạm vi trang lọc        : {args.pages}")
+    print(f"🔍 Số lượng tệp cần xử lý   : {len(files_to_process)} tệp")
+    print("=" * 66)
+
+    # 1. Kiểm tra trạng thái hạ tầng
+    print("🔍 Đang kiểm tra kết nối cụm phân tán...")
+    health = await client.check_health()
+
+    if not health["redis"]["online"]:
+        print(f"\n❌ LỖI HẠ TẦNG: Không thể kết nối tới Redis Server tại {settings.redis_host}:{settings.redis_port}")
+        print("👉 Vui lòng khởi chạy cụm hạ tầng bằng lệnh: docker compose up -d\n")
+        sys.exit(1)
+
+    if not health["minio"]["online"]:
+        print(f"\n❌ LỖI HẠ TẦNG: Không thể kết nối tới MinIO Server tại {settings.minio_internal_endpoint}")
+        print("👉 Vui lòng khởi chạy cụm hạ tầng bằng lệnh: docker compose up -d\n")
+        sys.exit(1)
+
+    workers = health["workers"]
+    print(f"  • Redis Server           : 🟢 Online ({health['redis']['latency_ms']:.1f}ms)")
+    print(f"  • MinIO Server           : 🟢 Online ({len(health['minio']['buckets'])} buckets)")
+    print(f"  • Worker 1 (Splitter)    : {'🟢 Online' if workers['splitter']['online'] else '🔴 Offline'}")
+    print(f"  • Worker 2 (OCR Engine)  : {'🟢 Online' if workers['ocr']['online'] else '🔴 Offline'}")
+    print(f"  • Worker 3 (Postprocess) : {'🟢 Online' if workers['postprocess']['online'] else '🔴 Offline'}")
+
+    if not health["cluster_ready"]:
+        print("\n⚠️ CẢNH BÁO: Cụm 3-Workers chưa hoạt động đầy đủ!")
+        print("👉 Vui lòng bật cụm 3 Workers trong 1 Terminal riêng bằng lệnh:")
+        print("   python run_workers.py\n")
+
+    # 2. Xử lý từng tài liệu
+    processed_summaries = []
+    start_all = time.time()
+
+    for idx, file_item in enumerate(files_to_process, start=1):
+        doc_stem = file_item.stem
+        doc_out_dir = output_dir / doc_stem
+
+        print(f"\n{'=' * 66}")
+        print(f"📄 [{idx}/{len(files_to_process)}] Đang xử lý: {file_item.name}")
+        print(f"{'=' * 66}")
+
+        t0 = time.time()
+        print(f"  📤 Đang đẩy file lên MinIO bucket '{settings.minio_bucket_inbound}' và phát lệnh...")
+
+        req_id = await client.submit_document(
+            document_input=file_item,
+            document_name=file_item.name,
+            pages_spec=args.pages or "all",
+            render_scale=args.scale,
+            save_figures=not args.no_figures,
+            create_zip=args.zip,
+        )
+        print(f"  🔖 Mã yêu cầu (Request ID): {req_id}")
+
+        def _on_progress(st_info: Dict[str, Any]):
+            render_terminal_progress(st_info["percent"], st_info["stage_display"])
+
+        try:
+            job_res = await client.wait_for_job(req_id, poll_interval=0.3, progress_callback=_on_progress)
+            render_terminal_progress(1.0, "🎉 Hoàn tất nhận diện và xuất bản kết quả!")
+            print()
+        except Exception as e:
+            print(f"\n❌ Lỗi khi xử lý {file_item.name}: {e}")
+            processed_summaries.append({
+                "file_name": file_item.name,
+                "doc_stem": doc_stem,
+                "total_pages": 0,
+                "total_time": time.time() - t0,
+                "total_boxes": 0,
+                "total_figs": 0,
+                "status": "FAIL"
+            })
+            continue
+
+        elapsed = time.time() - t0
+        print(f"  📥 Đang tải kết quả và đóng gói từ MinIO về '{doc_out_dir}'...")
+        client.download_job_artifacts(req_id, output_dir, doc_stem=doc_stem)
+
+        summary = job_res.get("summary") or {}
+        stages = summary.get("stages_latency_summary_ms") or {}
+        total_p = summary.get("total_pages", job_res.get("total_pages", 1))
+        tot_time = summary.get("total_time_seconds", elapsed)
+        avg_p = summary.get("avg_time_per_page_seconds", tot_time / max(total_p, 1))
+        ppm = summary.get("throughput_ppm", (total_p / max(tot_time, 1e-6)) * 60)
+        tot_boxes = summary.get("total_text_boxes", summary.get("total_boxes", 0))
+        tot_figs = summary.get("total_figures_extracted", summary.get("total_figures", 0))
+        tot_chars = summary.get("total_characters", summary.get("total_chars", 0))
+        urls = job_res.get("urls", {})
+
+        metrics = [
+            ("Tệp tài liệu", file_item.name),
+            ("Chế độ thực thi", "🚀 Phân tán V3 (Redis Streams + MinIO)"),
+            ("Mã Request ID", req_id),
+            ("Số trang xử lý", f"{total_p} trang" + (f" (phạm vi: {args.pages})" if args.pages else "")),
+            ("Tổng thời gian thực thi (E2E)", f"{tot_time:.2f} s"),
+            ("Thời gian trung bình / trang", f"{avg_p:.2f} s / trang"),
+            ("Thông lượng (Throughput)", f"{ppm:.1f} trang/phút (PPM)"),
+            ("Worker 1: Splitter Latency", f"{stages.get('total_splitter_ms', 0.0):.1f} ms"),
+            ("Worker 2: DocLayout Latency", f"{stages.get('total_layout_ms', 0.0):.1f} ms"),
+            ("Worker 2: Text Det Latency", f"{stages.get('total_detection_ms', stages.get('total_det_ms', 0.0)):.1f} ms"),
+            ("Worker 2: VietOCR Rec Latency", f"{stages.get('total_recognition_ms', stages.get('total_rec_ms', 0.0)):.1f} ms"),
+            ("Worker 3: Postprocess Latency", f"{stages.get('total_postprocess_ms', 0.0):.1f} ms"),
+            ("Tổng số vùng chữ (Boxes)", f"{tot_boxes} boxes"),
+            ("Tổng số hình ảnh bóc tách", f"{tot_figs} hình"),
+            ("Tổng số ký tự OCR", f"{tot_chars} ký tự"),
+            ("Thư mục kết quả", str(doc_out_dir)),
+            ("MinIO Full Text URL", urls.get("full_text_url") or "N/A"),
+            ("MinIO Telemetry URL", urls.get("telemetry_json_url") or "N/A"),
+        ]
+        if args.zip and urls.get("complete_zip_url"):
+            metrics.append(("MinIO Complete ZIP URL", urls["complete_zip_url"]))
+
+        print_summary_table(f"KẾT QUẢ XỬ LÝ PHÂN TÁN [{file_item.name}]", metrics)
+
+        if doc_out_dir.exists():
+            print(f"\n📁 Cấu trúc thư mục kết quả xuất bản:")
+            print(get_export_structure_tree(doc_out_dir))
+
+        processed_summaries.append({
+            "file_name": file_item.name,
+            "doc_stem": doc_stem,
+            "total_pages": total_p,
+            "total_time": tot_time,
+            "total_boxes": tot_boxes,
+            "total_figs": tot_figs,
+            "status": "SUCCESS"
+        })
+
+    await client.close()
+    return processed_summaries
 
 
 def main():
@@ -256,16 +418,33 @@ def main():
         action="store_true",
         help="Tự động đóng gói trọn bộ kết quả của mỗi tài liệu thành file .zip"
     )
+    parser.add_argument(
+        "--mode",
+        choices=["standalone", "distributed"],
+        default="standalone",
+        help="Chế độ thực thi: 'standalone' (mặc định: xử lý trực tiếp không cần cụm phân tán) hoặc 'distributed' (phân tán 3-Workers qua Redis Streams + MinIO + Disk Staging)."
+    )
+    parser.add_argument(
+        "--distributed",
+        action="store_const",
+        const="distributed",
+        dest="mode",
+        help="Lối tắt kích hoạt nhanh Chế độ Phân tán 3-Workers (tương đương --mode distributed)."
+    )
 
     args = parser.parse_args()
 
     if not args.input:
         parser.print_help()
         print("\n💡 Ví dụ thực thi nhanh:")
+        print("  # Chế độ Độc lập (Standalone V2):")
         print("  python main.py --input path/to/document.pdf")
         print("  python main.py --input path/to/image.png")
-        print("  python main.py --input path/to/folder_of_docs/")
-        print("  python main.py --input path/to/document.pdf --zip")
+        print("  python main.py --input path/to/folder_of_docs/ --zip")
+        print("\n  # Chế độ Phân tán 3-Workers (Distributed V3 - Redis Streams + MinIO):")
+        print("  python main.py --input path/to/document.pdf --mode distributed")
+        print("  python main.py --input path/to/document.pdf --distributed --zip")
+        print("  python main.py --input path/to/folder_of_docs/ --distributed")
         sys.exit(0)
 
     input_path = Path(args.input)
@@ -294,47 +473,55 @@ def main():
             sys.exit(1)
         files_to_process.append(input_path)
 
-    # 2. Hiển thị thông số phần cứng tự động phát hiện
-    hw = detect_hardware_profile()
-    print("=" * 66)
-    print("🚀 VIETNAMESE OCR PRODUCTION PIPELINE")
-    print("=" * 66)
-    print(f"💻 Cấu hình phần cứng tự động (Auto-Profiling):")
-    print(f"  • Nhân vật lý / Luồng logic: {hw['physical_cores']} Cores / {hw['logical_cores']} Threads")
-    print(f"  • PaddleOCR Text Det      : {hw['det_threads']} luồng CPU")
-    print(f"  • PP-LCNet Orientation    : {hw['ori_threads']} luồng CPU")
-    print(f"  • PP-DocLayout-S ONNX     : {hw['layout_threads']} luồng CPU")
-    print(f"  • VietOCR PyTorch Rec     : {hw['torch_threads']} luồng CPU")
-    print(f"📂 Thư mục xuất kết quả     : {output_dir.resolve()}")
-    if args.pages:
-        print(f"📄 Phạm vi trang lọc        : {args.pages}")
-    if input_path.is_dir():
-        print(f"🔍 Phát hiện {len(files_to_process)} tệp hợp lệ trong thư mục '{input_path}'.")
-    print("=" * 66)
-
-    # 3. Khởi tạo Pipeline duy nhất tái sử dụng
-    config = OcrConfig(
-        render_scale=args.scale,
-        enable_figure_extraction=not args.no_figures,
-        save_figures=not args.no_figures
-    )
-    pipeline = VietnameseOcrPipeline(config=config)
-
-    # 4. Xử lý tuần tự từng tài liệu
-    processed_summaries = []
+    # 2. Thực thi theo Chế độ được chỉ định
     start_all = time.time()
-    for file_item in files_to_process:
-        doc_res = process_single_file(
-            pipeline=pipeline,
-            file_path=file_item,
-            output_dir=output_dir,
-            pages=args.pages,
-            scale=args.scale,
-            export_structure=args.export_structure,
-            save_figures=not args.no_figures,
-            create_zip=args.zip
+    processed_summaries = []
+
+    if args.mode == "distributed":
+        processed_summaries = asyncio.run(
+            run_distributed_pipeline(files_to_process, output_dir, args)
         )
-        processed_summaries.append(doc_res)
+    else:
+        # CHẾ ĐỘ ĐỘC LẬP (STANDALONE V2):
+        # 2.1 Hiển thị thông số phần cứng tự động phát hiện (Auto-Profiling)
+        hw = detect_hardware_profile()
+        print("=" * 66)
+        print("🚀 VIETNAMESE OCR PRODUCTION PIPELINE (STANDALONE V2)")
+        print("=" * 66)
+        print(f"💻 Cấu hình phần cứng tự động (Auto-Profiling):")
+        print(f"  • Nhân vật lý / Luồng logic: {hw['physical_cores']} Cores / {hw['logical_cores']} Threads")
+        print(f"  • PaddleOCR Text Det      : {hw['det_threads']} luồng CPU")
+        print(f"  • PP-LCNet Orientation    : {hw['ori_threads']} luồng CPU")
+        print(f"  • PP-DocLayout-S ONNX     : {hw['layout_threads']} luồng CPU")
+        print(f"  • VietOCR PyTorch Rec     : {hw['torch_threads']} luồng CPU")
+        print(f"📂 Thư mục xuất kết quả     : {output_dir.resolve()}")
+        if args.pages:
+            print(f"📄 Phạm vi trang lọc        : {args.pages}")
+        if input_path.is_dir():
+            print(f"🔍 Phát hiện {len(files_to_process)} tệp hợp lệ trong thư mục '{input_path}'.")
+        print("=" * 66)
+
+        # 2.2 Khởi tạo Pipeline duy nhất tái sử dụng
+        config = OcrConfig(
+            render_scale=args.scale,
+            enable_figure_extraction=not args.no_figures,
+            save_figures=not args.no_figures
+        )
+        pipeline = VietnameseOcrPipeline(config=config)
+
+        # 2.3 Xử lý tuần tự từng tài liệu
+        for file_item in files_to_process:
+            doc_res = process_single_file(
+                pipeline=pipeline,
+                file_path=file_item,
+                output_dir=output_dir,
+                pages=args.pages,
+                scale=args.scale,
+                export_structure=args.export_structure,
+                save_figures=not args.no_figures,
+                create_zip=args.zip
+            )
+            processed_summaries.append(doc_res)
 
     total_all_time = time.time() - start_all
 
