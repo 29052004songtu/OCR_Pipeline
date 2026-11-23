@@ -206,6 +206,93 @@ class Worker2DiskAdapter:
     """
 
     @staticmethod
+    def build_page_meta_dict(
+        page_num: int,
+        page_stem: str,
+        raw_res: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """
+        Builds a clean, JSON-serializable dictionary from pipeline raw results.
+        Strips NumPy ndarrays and standardizes structure.
+        """
+        figures_meta: List[Dict[str, Any]] = []
+        for f_idx, fig in enumerate(raw_res.get("figures") or [], start=1):
+            lbl = str(fig.get("label", "figure")).lower()
+            fig_name = f"{page_stem}_fig_{f_idx:02d}_{lbl}.png"
+
+            fig_box = fig.get("box")
+            if fig_box is None:
+                fig_box = fig.get("coordinate")
+            if fig_box is None:
+                fig_box = [0, 0, 0, 0]
+            if isinstance(fig_box, np.ndarray):
+                fig_box = fig_box.tolist()
+
+            assoc_texts = []
+            for line in (fig.get("associated_text_lines", []) or []):
+                if isinstance(line, dict):
+                    assoc_texts.append(str(line.get("text", "")))
+                else:
+                    assoc_texts.append(str(line))
+
+            figures_meta.append({
+                "figure_id": str(fig.get("figure_id", f"{page_stem}_fig_{f_idx:02d}")),
+                "file_name": fig_name,
+                "label": lbl,
+                "score": round(float(fig.get("score", 0.0)), 4),
+                "box": [int(round(float(c))) for c in fig_box],
+                "ocr_text_inside": assoc_texts,
+            })
+
+        text_content = str(raw_res.get("text", "") or "")
+
+        clean_blocks: List[Dict[str, Any]] = []
+        for b in (raw_res.get("text_blocks") or []):
+            poly = b.get("box")
+            if isinstance(poly, np.ndarray):
+                poly = poly.tolist()
+            elif isinstance(poly, list):
+                poly = [[float(coord) for coord in pt] if isinstance(pt, (list, tuple, np.ndarray)) else float(pt) for pt in poly]
+            clean_blocks.append({
+                "box": poly,
+                "text": str(b.get("text", "")),
+                "score": round(float(b.get("score", 1.0)), 4) if "score" in b else None,
+            })
+
+        clean_layout_blocks: List[Dict[str, Any]] = []
+        for lb in (raw_res.get("layout_blocks") or []):
+            lb_box = lb.get("box") or lb.get("coordinate") or [0, 0, 0, 0]
+            if isinstance(lb_box, np.ndarray):
+                lb_box = lb_box.tolist()
+            clean_layout_blocks.append({
+                "label": str(lb.get("label", "text")),
+                "score": round(float(lb.get("score", 0.0)), 4),
+                "box": [round(float(c), 1) for c in lb_box[:4]],
+            })
+
+        inversion_detected = bool(
+            raw_res.get("inversion_detected")
+            if "inversion_detected" in raw_res
+            else raw_res.get("inversion_suspected", False)
+        )
+        return {
+            "page_num": page_num,
+            "page_id": page_stem,
+            "char_count": len(text_content),
+            "word_count": len(text_content.split()),
+            "viet_char_ratio": round(float(raw_res.get("viet_char_ratio", 1.0)), 4),
+            "inversion_detected": inversion_detected,
+            "inversion_corrected": bool(raw_res.get("inversion_corrected", False)),
+            "inversion_ratio": round(float(raw_res.get("inversion_ratio", 0.0)), 4),
+            "text": text_content,
+            "text_blocks": clean_blocks,
+            "layout_blocks": clean_layout_blocks,
+            "figures": figures_meta,
+            "performance": raw_res.get("performance") or {},
+            "status": "COMPLETED",
+        }
+
+    @staticmethod
     def persist_page_results(
         staging_dir: Union[str, Path],
         page_num: int,
@@ -275,26 +362,20 @@ class Worker2DiskAdapter:
                 "score": round(float(b.get("score", 1.0)), 4) if "score" in b else None,
             })
 
+        # 4b. Clean layout blocks (strip numpy types)
+        clean_layout_blocks: List[Dict[str, Any]] = []
+        for lb in (raw_res.get("layout_blocks") or []):
+            lb_box = lb.get("box") or lb.get("coordinate") or [0, 0, 0, 0]
+            if isinstance(lb_box, np.ndarray):
+                lb_box = lb_box.tolist()
+            clean_layout_blocks.append({
+                "label": str(lb.get("label", "text")),
+                "score": round(float(lb.get("score", 0.0)), 4),
+                "box": [round(float(c), 1) for c in lb_box[:4]],
+            })
+
         # 5. Build clean JSON-serializable dictionary
-        inversion_detected = bool(
-            raw_res.get("inversion_detected")
-            if "inversion_detected" in raw_res
-            else raw_res.get("inversion_suspected", False)
-        )
-        page_meta = {
-            "page_num": page_num,
-            "page_id": page_stem,
-            "char_count": len(text_content),
-            "word_count": len(text_content.split()),
-            "viet_char_ratio": round(float(raw_res.get("viet_char_ratio", 1.0)), 4),
-            "inversion_detected": inversion_detected,
-            "inversion_corrected": bool(raw_res.get("inversion_corrected", False)),
-            "text": text_content,
-            "text_blocks": clean_blocks,
-            "figures": figures_meta,
-            "performance": raw_res.get("performance") or {},
-            "status": "COMPLETED",
-        }
+        page_meta = Worker2DiskAdapter.build_page_meta_dict(page_num, page_stem, raw_res)
 
         # 6. Save temp_meta JSON atomically
         meta_path = staging_path / "temp_meta" / f"{page_stem}_result.json"

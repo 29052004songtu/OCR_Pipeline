@@ -70,17 +70,40 @@ class LayoutDetector:
 
         # Danh mục nhãn hình ảnh thực sự (TUYỆT ĐỐI LOẠI TRỪ figure_title)
         self.graphic_classes = {"image", "chart", "header_image"}
+        # Danh mục nhãn khối cấu trúc văn bản (Điều 1.4: doc_title, paragraph_title, text, abstract, algorithm, table...)
+        self.text_layout_classes = {
+            "doc_title", "paragraph_title", "text", "abstract", "algorithm",
+            "table", "footnote", "aside_text", "content", "reference",
+            "formula", "table_title", "figure_title", "chart_title", "header", "footer"
+        }
         self.class_thresholds = {
             "image": 0.35,
             "chart": 0.40,
             "header_image": 0.40,
-            "table": 0.50
+            "footer_image": 0.40,
+            "table": 0.40,
+            "algorithm": 0.25,
+            "doc_title": 0.34,
+            "paragraph_title": 0.34,
+            "text": 0.34,
+            "aside_text": 0.34,
+            "footnote": 0.34,
+            "abstract": 0.34,
         }
 
     def detect(self, img_bgr: np.ndarray) -> List[Dict[str, Any]]:
         """Phát hiện bố cục toàn trang bằng PP-DocLayout-S ONNX."""
         if img_bgr is None or not isinstance(img_bgr, np.ndarray) or img_bgr.size == 0:
             return []
+
+        # Tối ưu hóa bộ nhớ đệm suy luận an toàn: Kiểm tra cả id(img_bgr) VÀ chữ ký nội dung điểm ảnh
+        # để chống va chạm địa chỉ bộ nhớ khi Python cấp phát lại vùng nhớ cho trang tiếp theo.
+        img_sig = (id(img_bgr), img_bgr.shape, hash(img_bgr[::16, ::16].tobytes()))
+        if (
+            getattr(self, "_cached_img_id", None) == id(img_bgr)
+            and getattr(self, "_cached_img_sig", None) == img_sig
+        ):
+            return self._cached_boxes
 
         h_orig, w_orig = img_bgr.shape[:2]
 
@@ -111,9 +134,60 @@ class LayoutDetector:
                 "score": score,
                 "coordinate": [xmin, ymin, xmax, ymax]
             })
+
+        self._cached_img_id = id(img_bgr)
+        self._cached_img_sig = img_sig
+        self._cached_boxes = valid_boxes
         return valid_boxes
 
-    def extract_figures(
+    def extract_layout_blocks(
+        self,
+        img_bgr: np.ndarray,
+        score_threshold: Optional[float] = None,
+        precomputed_boxes: Optional[List[Dict[str, Any]]] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Trích xuất các khối cấu trúc văn bản (doc_title, paragraph_title, text, algorithm, table, footnote...)
+        phục vụ sắp xếp thứ tự đọc 2 tầng (Layout-Guided XY-Cut) theo Điều 1.4.
+        """
+        if precomputed_boxes is not None:
+            boxes = precomputed_boxes
+        else:
+            if img_bgr is None or not isinstance(img_bgr, np.ndarray) or img_bgr.size == 0:
+                return []
+            boxes = self.detect(img_bgr)
+
+        h_orig, w_orig = img_bgr.shape[:2] if (img_bgr is not None and hasattr(img_bgr, "shape")) else (1253, 893)
+        min_blk_w = max(4.0, w_orig * 0.012)
+        min_blk_h = max(4.0, h_orig * 0.006)
+
+        effective_thresh = score_threshold if score_threshold is not None else getattr(self.config, "layout_score_threshold", self.score_threshold)
+        layout_blocks = []
+        for b in boxes:
+            lbl = b["label"].lower()
+            if lbl not in self.text_layout_classes:
+                continue
+
+            if score_threshold is not None:
+                min_score = score_threshold
+            elif effective_thresh != 0.40:
+                min_score = effective_thresh
+            else:
+                min_score = self.class_thresholds.get(lbl, 0.34)
+
+            if b["score"] >= min_score:
+                coord = b["coordinate"]
+                xmin, ymin, xmax, ymax = [float(c) for c in coord[:4]]
+                if (xmax - xmin) >= min_blk_w and (ymax - ymin) >= min_blk_h:
+                    layout_blocks.append({
+                        "label": lbl,
+                        "score": float(b["score"]),
+                        "coordinate": [xmin, ymin, xmax, ymax],
+                        "box": [xmin, ymin, xmax, ymax]
+                    })
+        return layout_blocks
+
+    def extract_layout(
         self,
         img_bgr: np.ndarray,
         page_id: str = "page_0001",
@@ -121,22 +195,50 @@ class LayoutDetector:
         score_threshold: Optional[float] = None,
         merge_bboxes_mode: Optional[str] = None,
         filter_large_image: Optional[bool] = None
-    ) -> List[Dict[str, Any]]:
+    ) -> Dict[str, Any]:
         """
-        Trích xuất và lưu các hình ảnh minh họa từ trang sách.
-        - Loại bỏ hoàn toàn figure_title (không cắt dải chữ chú thích).
-        - Gộp các hộp sơ đồ con vào hộp bao lớn (IoM >= 0.5) khi merge_bboxes_mode="large".
-        - Cắt độc lập .copy() tránh giữ tham chiếu mảng mẹ 26MB.
-        - Lưu đĩa an toàn Unicode bằng cv2.imencode.
+        Thực thi phát hiện bố cục toàn diện trong 1 lần chạy ONNX duy nhất:
+        - Bóc tách hình ảnh/biểu đồ (figures)
+        - Trích xuất khối cấu trúc văn bản (layout_blocks)
+        - Trả về dict: {"figures": ..., "layout_blocks": ..., "all_boxes": ...}
         """
         if img_bgr is None or not isinstance(img_bgr, np.ndarray) or img_bgr.size == 0:
-            return []
+            return {"figures": [], "layout_blocks": [], "all_boxes": []}
 
+        boxes = self.detect(img_bgr)
+        figures = self._process_figures_from_boxes(
+            img_bgr,
+            boxes,
+            page_id=page_id,
+            output_dir=output_dir,
+            score_threshold=score_threshold,
+            merge_bboxes_mode=merge_bboxes_mode,
+            filter_large_image=filter_large_image
+        )
+        layout_blocks = self.extract_layout_blocks(
+            img_bgr,
+            score_threshold=score_threshold,
+            precomputed_boxes=boxes
+        )
+        return {
+            "figures": figures,
+            "layout_blocks": layout_blocks,
+            "all_boxes": boxes
+        }
+
+    def _process_figures_from_boxes(
+        self,
+        img_bgr: np.ndarray,
+        boxes: List[Dict[str, Any]],
+        page_id: str = "page_0001",
+        output_dir: Optional[Union[str, Path]] = None,
+        score_threshold: Optional[float] = None,
+        merge_bboxes_mode: Optional[str] = None,
+        filter_large_image: Optional[bool] = None
+    ) -> List[Dict[str, Any]]:
         h_orig, w_orig = img_bgr.shape[:2]
         img_area = float(w_orig * h_orig)
-        boxes = self.detect(img_bgr)
 
-        # Quyết định tham số thực thi linh hoạt từ config hoặc override
         effective_thresh = score_threshold if score_threshold is not None else getattr(self.config, "layout_score_threshold", self.score_threshold)
         merge_mode = merge_bboxes_mode if merge_bboxes_mode is not None else getattr(self.config, "layout_merge_bboxes_mode", self.merge_bboxes_mode)
         should_filter_large = filter_large_image if filter_large_image is not None else getattr(self.config, "layout_filter_large_image", self.filter_large_image)
@@ -148,8 +250,6 @@ class LayoutDetector:
             if lbl not in self.graphic_classes:
                 continue
 
-            # Ngưỡng tin cậy: nếu chỉ định ngưỡng cụ thể, dùng đúng ngưỡng đó;
-            # nếu dùng mặc định 0.40, dùng class_thresholds để cân chỉnh nhạy bén cho từng lớp.
             if score_threshold is not None:
                 min_score = score_threshold
             elif effective_thresh != 0.40:
@@ -163,7 +263,6 @@ class LayoutDetector:
                 bx2, by2 = min(float(w_orig), box[2]), min(float(h_orig), box[3])
                 box_area = (bx2 - bx1) * (by2 - by1)
 
-                # Bộ lọc ảnh ảo chiếm toàn trang (filter_large_image)
                 if should_filter_large:
                     area_thresh = 0.82 if w_orig > h_orig else 0.93
                     if box_area > area_thresh * img_area:
@@ -189,7 +288,6 @@ class LayoutDetector:
                     o_box = oth["coordinate"]
                     o_area = max(0.0, o_box[2] - o_box[0]) * max(0.0, o_box[3] - o_box[1])
 
-                    # Tính diện tích giao nhau
                     x1, y1 = max(c_box[0], o_box[0]), max(c_box[1], o_box[1])
                     x2, y2 = min(c_box[2], o_box[2]), min(c_box[3], o_box[3])
                     inter_area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
@@ -212,10 +310,8 @@ class LayoutDetector:
         else:
             merged_figures = candidate_boxes
 
-        # Sắp xếp các hộp ảnh theo thứ tự đọc tự nhiên (top-to-bottom, left-to-right) qua Recursive YX-Cut
         ordered_figures = sort_reading_order(merged_figures)
 
-        # 3. Chuẩn bị thư mục nếu lưu file xuống đĩa
         page_folder = None
         if output_dir is not None:
             output_dir_p = Path(output_dir)
@@ -234,13 +330,11 @@ class LayoutDetector:
             ymax = max(0, min(int(round(box[3])), h_orig))
 
             if (xmax - xmin) >= 15 and (ymax - ymin) >= 15:
-                # BẮT BUỘC .copy() ĐỂ GIẢI PHÓNG MẢNG MẸ 26MB
                 crop_bgr = img_bgr[ymin:ymax, xmin:xmax].copy()
                 figure_id = f"{page_id}_figure_{idx:02d}"
                 file_name = f"{figure_id}_{fig['label']}.png"
                 file_path_str = ""
 
-                # Ghi đĩa an toàn Unicode qua cv2.imencode
                 if page_folder is not None:
                     file_path = page_folder / file_name
                     ext = file_path.suffix or ".png"
@@ -261,4 +355,30 @@ class LayoutDetector:
                     "image": crop_bgr
                 })
         return saved_figures
+
+    def extract_figures(
+        self,
+        img_bgr: np.ndarray,
+        page_id: str = "page_0001",
+        output_dir: Optional[Union[str, Path]] = None,
+        score_threshold: Optional[float] = None,
+        merge_bboxes_mode: Optional[str] = None,
+        filter_large_image: Optional[bool] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Trích xuất và lưu các hình ảnh minh họa từ trang sách.
+        - Loại bỏ hoàn toàn figure_title (không cắt dải chữ chú thích).
+        - Gộp các hộp sơ đồ con vào hộp bao lớn (IoM >= 0.5) khi merge_bboxes_mode="large".
+        - Cắt độc lập .copy() tránh giữ tham chiếu mảng mẹ 26MB.
+        - Lưu đĩa an toàn Unicode bằng cv2.imencode.
+        """
+        res = self.extract_layout(
+            img_bgr,
+            page_id=page_id,
+            output_dir=output_dir,
+            score_threshold=score_threshold,
+            merge_bboxes_mode=merge_bboxes_mode,
+            filter_large_image=filter_large_image
+        )
+        return res["figures"]
 

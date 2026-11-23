@@ -5,7 +5,7 @@ khởi tạo trực tiếp bằng PaddleX ONNX Runtime Engine.
 Tuân thủ nghiêm ngặt Báo cáo Phản biện Đối lập:
 - Khởi tạo trực tiếp create_model, loại bỏ model Recognition thừa (giải phóng 381MB RAM, tăng tốc cold-start 10x).
 - Khóa cứng độ phân giải limit_side_len=1280 (H1.4) bảo toàn 100% độ chính xác cho mã lệnh nhỏ.
-- Ghim 6 luồng CPU cho DBNet (điểm ngọt 214ms) và 4 luồng cho Orientation.
+- Ghim 4 luồng CPU cho DBNet (tránh thermal throttling) và 4 luồng cho Orientation.
 - Fast Slicing kèm Aspect Ratio Guard (H/W >= 1.5) và ROTATE_90_COUNTERCLOCKWISE (H1.2).
 - Giữ nguyên lớp PaddleDetector và phương thức detect(img_bgr) -> (processed_img, dt_polys, angles).
 """
@@ -31,7 +31,7 @@ class PaddleDetector:
         self.config = config
 
         # Cấu hình ONNX Runtime Engine thích ứng động theo phần cứng
-        cfg_det_threads = getattr(self.config, "det_threads", 6)
+        cfg_det_threads = getattr(self.config, "det_threads", 4)
         det_threads = num_threads if num_threads is not None else cfg_det_threads
         ori_threads = min(num_threads, 4) if num_threads is not None else getattr(self.config, "ori_threads", 4)
         det_engine_cfg = {
@@ -107,9 +107,34 @@ class PaddleDetector:
         # 3. Phân loại góc quay theo lô (Batch Orientation Prediction)
         if self.config.use_textline_orientation and len(ori_crops) > 0:
             ori_res = list(self.text_ori_model.predict(ori_crops))
-            angles = [180 if r["label_names"][0] == "180_degree" else 0 for r in ori_res]
+            raw_angles = [180 if r["label_names"][0] == "180_degree" else 0 for r in ori_res]
         else:
-            angles = [0] * len(dt_polys)
+            raw_angles = [0] * len(dt_polys)
+
+        # 4. Thu thập Tín hiệu Phân loại Hướng Cấp Trang (Page-Level Orientation Voting - Mục 1.5 & Điều 1.4)
+        total_boxes = len(raw_angles)
+        num_180 = sum(1 for a in raw_angles if a in (180, 1))
+        inversion_ratio = (num_180 / total_boxes) if total_boxes > 0 else 0.0
+        voting_threshold = getattr(self.config, "inversion_voting_threshold", getattr(self.config, "inversion_detect_threshold", 0.50))
+        self.last_inversion_ratio = inversion_ratio
+        self.last_raw_angles = raw_angles
+        self.last_orientation_stats = {
+            "total_boxes": total_boxes,
+            "num_180": num_180,
+            "inversion_ratio": round(inversion_ratio, 4),
+            "is_page_inverted": inversion_ratio >= voting_threshold
+        }
+
+        # 5. Đồng thuận Hướng Mức Trang (Page-Level Orientation Consensus)
+        # Triệt tiêu 100% lỗi lật nhầm 180° trên dòng đơn lẻ khi trang tổng thể là xuôi (inversion_ratio < threshold)
+        enable_consensus = getattr(self.config, "enable_page_orientation_consensus", True)
+        if enable_consensus and total_boxes > 0 and voting_threshold > 0:
+            if inversion_ratio < voting_threshold:
+                angles = [0] * total_boxes
+            else:
+                angles = [180] * total_boxes
+        else:
+            angles = raw_angles
 
         return processed_img, dt_polys, angles
 

@@ -121,12 +121,16 @@ class ClusterManager:
 
         # 4. Background Orphan Sweeper
         async def _periodic_sweep():
+            sweep_interval = max(60, self.settings.orphan_sweep_interval_minutes * 60)
+            max_age_hours = max(0.25, self.settings.orphan_ttl_minutes / 60.0)
             while not self._stop_event.is_set():
                 try:
-                    await asyncio.sleep(1800)  # every 30 mins
+                    await asyncio.sleep(sweep_interval)
                     if self._stop_event.is_set():
                         break
-                    swept = await asyncio.to_thread(self.staging_manager.sweep_orphaned_dirs)
+                    swept = await asyncio.to_thread(
+                        self.staging_manager.sweep_orphaned_dirs, max_age_hours=max_age_hours
+                    )
                     if swept > 0:
                         logger.info("Periodic sweeper cleaned %d orphaned staging directories.", swept)
                 except asyncio.CancelledError:
@@ -194,7 +198,9 @@ class ClusterManager:
         # Stream inspections
         streams_to_check = [
             (self.settings.stream_tasks_split, self.settings.group_splitter),
+            (self.settings.stream_tasks_ocr_high, self.settings.group_ocr),
             (self.settings.stream_tasks_ocr, self.settings.group_ocr),
+            (self.settings.stream_tasks_ocr_bulk, self.settings.group_ocr),
             (self.settings.stream_jobs_postprocess, self.settings.group_postprocess),
             (self.settings.stream_tasks_dead_letter, self.settings.group_dlq),
         ]

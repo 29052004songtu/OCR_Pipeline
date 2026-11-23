@@ -27,14 +27,17 @@ class ResilientWebhookTransport(httpx.AsyncBaseTransport):
 
     def __init__(
         self,
-        max_retries: int = 3,
-        backoff_factor: float = 0.5,
+        max_retries: int = 5,
+        backoff_factor: float = 1.0,
         webhook_secret: Union[str, bytes] = "",
+        max_backoff_delay: float = 30.0,
+        inner_transport: Optional[httpx.AsyncBaseTransport] = None,
         **transport_kwargs
     ):
-        self._inner_transport = httpx.AsyncHTTPTransport(**transport_kwargs)
+        self._inner_transport = inner_transport or httpx.AsyncHTTPTransport(**transport_kwargs)
         self.max_retries = max_retries
         self.backoff_factor = backoff_factor
+        self.max_backoff_delay = max_backoff_delay
 
         if isinstance(webhook_secret, str):
             self.webhook_secret = webhook_secret.encode("utf-8") if webhook_secret else b""
@@ -68,7 +71,7 @@ class ResilientWebhookTransport(httpx.AsyncBaseTransport):
                 # If server error (5xx) or rate limited (429), check if retries remain
                 if attempts <= self.max_retries:
                     await response.aclose()
-                    delay = self.backoff_factor * (2 ** (attempts - 1))
+                    delay = min(self.backoff_factor * (2 ** (attempts - 1)), self.max_backoff_delay)
                     logger.warning(
                         "Webhook returned status %d. Retrying %d/%d after %.2fs...",
                         response.status_code, attempts, self.max_retries, delay
@@ -84,7 +87,7 @@ class ResilientWebhookTransport(httpx.AsyncBaseTransport):
                     logger.error("Webhook failed after %d attempts: %s", attempts, exc)
                     raise exc
 
-                delay = self.backoff_factor * (2 ** (attempts - 1))
+                delay = min(self.backoff_factor * (2 ** (attempts - 1)), self.max_backoff_delay)
                 logger.warning(
                     "Webhook connection error (%s: %s). Retrying %d/%d after %.2fs...",
                     type(exc).__name__, exc, attempts, self.max_retries, delay

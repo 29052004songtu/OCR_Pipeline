@@ -1,328 +1,389 @@
-# Vietnamese Document OCR & Layout Analysis Pipeline
+# Vietnamese Document OCR & Layout Analysis Pipeline (V3.2 Production)
 
 [![Python Version](https://img.shields.io/badge/Python-3.10%20%7C%203.11-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-Apache%202.0-green.svg)](LICENSE)
 [![Inference Engine](https://img.shields.io/badge/Inference-100%25%20CPU%20Optimized-orange.svg)]()
 [![ONNX Runtime](https://img.shields.io/badge/ONNX%20Runtime-1.16%2B-brightgreen.svg)](https://onnxruntime.ai/)
-[![Distributed Architecture](https://img.shields.io/badge/Distributed%20V3-Redis%20Streams%20%2B%20MinIO-red.svg)]()
+[![Distributed Architecture](https://img.shields.io/badge/Distributed%20V3.2-Redis%20Streams%20%2B%20MinIO%20Zero--Disk-red.svg)]()
 
-Hệ thống OCR nhận diện văn bản tiếng Việt độ chính xác cao kết hợp phân tích bố cục tài liệu và trích xuất hình ảnh tự động. Được thiết kế tối ưu hóa chuyên sâu để vận hành tốc độ cao trên **100% CPU thông thường (không cần GPU rời)** và hỗ trợ linh hoạt 2 chế độ vận hành: **Độc lập (Standalone)** và **Phân tán Đa yêu cầu 3-Workers (Distributed V3)**.
+A high-accuracy Vietnamese document OCR, layout analysis (**PP-DocLayout-S**), and figure extraction pipeline engineered for CPU-only environments (no discrete GPU required). The system supports two flexible execution modes: **Standalone (Single-Node)** and **Distributed 3-Worker Zero-Disk (Redis Streams + MinIO S3)** for concurrent multi-request workloads.
+
+### Key Highlights of V3.2 Production
+
+- **Standardized Open-Source Core (Apache 2.0):** Integrates `PP-DocLayout-S` (ONNX Runtime layout analysis across 23 classes, including 16 text layout classes), `PaddleOCR PP-OCRv6 DBNet` (text line detection), `PP-LCNet` (language-agnostic 180° page-level orientation voting), and `VietOCR (vgg_seq2seq)`.
+- **Long-Line Aspect-Ratio Protection (`filters.py`):** Prevents valid wide horizontal text lines from being dropped by heuristic aspect-ratio filters (`max_aspect_ratio`), preserving dense academic and administrative prose.
+- **Deterministic Vietnamese Post-Processing (`postprocessor.py`):** Applies 6 universal Vietnamese punctuation normalization rules paired with a **Code & URL Syntax Guard** to eliminate repeated n-gram artifacts and sequential decoding hallucinations without corrupting code snippets or links.
+- **Scale-Invariant Two-Level Layout-Guided XY-Cut:** Reconstructs natural reading order across `PP-DocLayout-S` structural blocks (`doc_title`, `paragraph_title`, `text`, `algorithm`, `table`, `formula`, `footnote`, etc.) normalized by median line height $H_{\text{med}}$.
+- **Dual Export Mode (RAG/LLM-Ready):** Configurable switch to include or exclude OCR text detected inside embedded figures from the primary reading text (`--include-figure-text` / `--no-figure-text`).
+- **Hybrid Layout-Guided Recognizer:** Optional routing of `algorithm`/code blocks to `latin_PP-OCRv5_mobile_rec` (ONNX CTC) while keeping Vietnamese prose on `VietOCR VGG-Seq2Seq` (`--hybrid-code` / `--enable-hybrid-routing`).
+- **Distributed V3.2 Zero-Disk Architecture (Redis Streams + MinIO Pull-by-ID):**
+  - **Backend Pull-by-ID Contract:** Backends upload documents to `ocr-inbound` and push lightweight `{request_id, file_id}` events to Redis Streams; Workers pull directly by `file_id`.
+  - **Zero-Disk In-Memory Streaming & Adaptive Buffering:** Dynamically streams files via `io.BytesIO` or chunked `SpooledTemporaryFile` based on available RAM (`OCR_MAX_INPUT_FILE_MB=0`), maintaining `0` orphan staging files in `/tmp/ocr_staging`.
+  - **Automated Artifact Lifecycle (MinIO ILM):** Bucket `ocr-artifacts` automatically expires objects after 1 day (`MINIO_ARTIFACTS_EXPIRE_DAYS=1`).
+  - **Resilient HMAC Webhooks & Anti-413 Slim Mode:** Delivers AWS SigV4 presigned URLs and `HMAC-SHA256` signed payloads (`X-Signature-SHA256`, `X-Signature-Timestamp` signed over `"{timestamp}." + body_bytes`), automatically deduplicating `pages` and switching to `payload_mode: "slim"` when exceeding `WEBHOOK_MAX_PAYLOAD_KB` (default `512 KB`) to prevent `HTTP 413` errors.
+  - **Production Queue Hardening:** Fair Queuing (`high` / `normal` / `bulk`), atomic idempotent page accounting via Lua `SADD`, persistent Redis **AOF + RDB**, **Activity/Stall Watchdog** with dynamic per-page timeout budgets, and **Poison-Pill DLQ Routing**.
+- **4-Tier Multi-File Streamlit Web UI (`app_demo.py`):** Upload and process mixed batches of PDFs and images concurrently, inspect per-document and per-page visual overlays, and download individual or batch `.zip` archives.
 
 ---
 
-## 1. Tổng quan & Yêu cầu Hệ thống
+## 1. Overview & System Requirements
 
-### 1.1. Hai chế độ vận hành linh hoạt
+### 1.1. Execution Modes
 
-| Tiêu chí | ⚡ Chế độ Độc lập (Standalone) | 🚀 Chế độ Phân tán 3-Workers (Distributed V3) |
+| Feature | Standalone Mode (V3.2) | Distributed 3-Worker Mode (Zero-Disk V3.2) |
 | :--- | :--- | :--- |
-| **Mục đích** | Thử nghiệm nhanh, phân tích tài liệu cá nhân | Phục vụ production, chịu tải đa yêu cầu đồng thời |
-| **Kiến trúc** | In-process Monolith (Chạy trực tiếp) | Cụm 3-Workers: Splitter → OCR Engine → Postprocess |
-| **Hạ tầng phụ trợ** | **Không cần** bất kỳ dịch vụ ngoài nào | Redis 7+ (Streams Broker) & MinIO (S3 Storage) |
-| **Cơ chế truyền dữ liệu**| RAM nội bộ | Fast Local Disk Staging + MinIO Presigned SigV4 |
-| **Cách khởi chạy** | `python main.py` hoặc Streamlit UI | `docker compose up -d` + `python run_workers.py` |
+| **Target Use Case** | Quick testing, local single-user analysis | Multi-request production workloads |
+| **Architecture** | In-process single runtime | 3 decoupled workers: Splitter → OCR Engine → Postprocessor |
+| **External Dependencies** | **None** | Redis 7+ (Streams Broker, AOF/RDB) & MinIO (S3 Object Storage) |
+| **Data Transport** | Local RAM / disk | Zero-Disk In-Memory Streaming via MinIO S3 (`0` files in `/tmp/ocr_staging`) |
+| **Trigger Contract** | Local file path or directory | Local file path or MinIO Pull-by-ID (`--file-id <key>`) |
+| **Queue Scheduling** | Sequential per page | Fair Queuing (`high` / `normal` / `bulk`), Lua `SADD`, Backpressure, Watchdog |
+| **Outputs** | Standardized 5-part folder & optional ZIP | MinIO `ocr-artifacts` (1-day ILM) + HMAC-SHA256 Webhook + SigV4 URLs |
+| **Entry Command** | `python main.py` or `streamlit run app_demo.py` | `docker compose up -d` + `python run_workers.py` |
 
-### 1.2. Yêu cầu Hệ thống & Môi trường
+### 1.2. System Requirements
 
-- **Hệ điều hành**: Tương thích hoàn toàn trên Linux (Ubuntu, Debian, CentOS, Fedora, Arch...), macOS và Windows 10/11.
-- **Python**: Khuyến nghị phiên bản `Python 3.10` hoặc `Python 3.11`.
-- **Phần cứng**: Chạy trực tiếp trên CPU thông thường (tối thiểu 2 Cores; thuật toán *Dynamic Hardware Auto-Profiling* sẽ tự động nhận diện và phân bổ luồng CPU tối ưu).
-- **Bộ nhớ RAM**:
-  - Chế độ Độc lập: Tối thiểu 4 GB (Khuyến nghị 8 GB cho tài liệu PDF nhiều trang).
-  - Chế độ Phân tán: Khuyến nghị từ 8 GB đến 16 GB để chạy đồng thời cụm 3 Workers và xử lý đa tác vụ song song mượt mà.
+- **OS:** Linux (Ubuntu, Debian, Fedora, Arch, CentOS), macOS, or Windows 10/11.
+- **Python:** `Python 3.10` or `Python 3.11` recommended.
+- **CPU:** Runs 100% on standard CPUs (minimum 2 cores). *Dynamic Hardware Auto-Profiling* automatically tunes thread pools (e.g., on 4 Cores / 8 Threads: `det_threads=4`, `ori_threads=4`, `layout_threads=4`, `torch_threads=4`).
+- **RAM:**
+  - **Standalone:** Minimum 4 GB (8 GB recommended for large multi-page PDFs).
+  - **Distributed:** 8–16 GB recommended for running all 3 workers and concurrent requests smoothly.
 
 ---
 
-## 2. Cài đặt Môi trường Python (3 Phút)
+## 2. Quick Installation
 
-### Bước 1: Clone mã nguồn về máy
+### Step 1: Clone the Repository
 ```bash
-git clone <repo_url>
-cd OCR_Pipeline_Test
+git clone https://github.com/29052004songtu/OCR_Pipeline.git
+cd OCR_Pipeline
 ```
 
-### Bước 2: Tạo môi trường ảo
+### Step 2: Create a Virtual Environment
 
-**Lựa chọn A — Sử dụng Conda (Khuyến nghị):**
+**Option A — Conda (Recommended):**
 ```bash
 conda create -n vn-ocr python=3.11 -y
 conda activate vn-ocr
 ```
 
-**Lựa chọn B — Sử dụng Python venv chuẩn:**
+**Option B — Standard Python `venv`:**
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate     # Trên Linux / macOS
-# hoặc: .venv\Scripts\activate  # Trên Windows
+source .venv/bin/activate     # Linux / macOS
+# or: .venv\Scripts\activate  # Windows
 ```
 
-### Bước 3: Cài đặt các thư viện phụ thuộc & tạo file cấu hình
+### Step 3: Install Dependencies & Configure Environment
 ```bash
 pip install --upgrade pip
 pip install -r requirements.txt
 cp .env.example .env
 ```
 
-> **Lưu ý về Trọng số Mô hình (Weights):**
-> - Mô hình phân tích bố cục siêu nhẹ `models/pp-doclayout-s.onnx` (4.7 MB) đã được tích hợp sẵn trong repo.
-> - Trọng số Text Detection PP-OCRv6 và Text Recognition VietOCR (`vgg_seq2seq.pth`) sẽ được tải tự động và lưu vào cache trong lần khởi chạy đầu tiên.
+> **Model Weights Note:**
+> - `models/pp-doclayout-s.onnx` (4.7 MB) is bundled directly in the repository.
+> - `PP-OCRv6_small_det`, `PP-LCNet_x1_0_textline_ori`, `VietOCR` (`vgg_seq2seq`), and `latin_PP-OCRv5_mobile_rec` (when `--hybrid-code` is enabled) are downloaded automatically and cached on first run.
 
 ---
 
-## 3. Thiết lập Hạ tầng Phân tán (Redis + MinIO + 3 Workers)
+## 3. Distributed Infrastructure Setup (Redis + MinIO + 3 Workers)
 
-> 💡 **Mẹo:** Nếu bạn chỉ muốn chạy thử nghiệm nhanh ở **Chế độ Độc lập (Standalone)**, bạn có thể **bỏ qua Mục 3** và nhảy thẳng tới **Mục 4.1**.
+> **Tip:** If you only want to run **Standalone Mode**, skip Section 3 and jump directly to **Section 4.1**.
 
-### 3.1. Bật Hạ tầng Dịch vụ (Redis Broker + MinIO Object Storage)
+### 3.1. Start Infrastructure Containers
 
-#### Cách 1: Khuyến nghị — Nhanh nhất với Docker / Podman Compose
-File `docker-compose.yml` đã được định cấu hình sẵn sàng với Redis 7 Alpine và MinIO S3 Object Storage:
+`docker-compose.yml` provisions three services:
+1. **`ocr_redis` (Redis 7 Alpine):** Configured with dual persistence (**AOF** `--appendonly yes --appendfsync everysec` and **RDB** `--save 900 1 --save 300 10 --save 60 10000`) and `noeviction` memory policy on `127.0.0.1:6379`.
+2. **`ocr_minio` (MinIO S3):** Persistent storage backed by `minio_data`, bound to `127.0.0.1:9000` (S3 API) and `127.0.0.1:9001` (Web Console).
+3. **`ocr_minio_init` (`jumpserver/mc`):** Automatically creates `ocr-inbound` and `ocr-artifacts` buckets and configures a 1-day ILM expiration rule on `ocr-artifacts`.
 
 ```bash
-# Khởi chạy ngầm toàn bộ dịch vụ (chọn lệnh phù hợp với hệ thống của bạn):
+# Start Redis and MinIO in the background
 docker compose up -d
-# hoặc nếu dùng Podman Compose:
-podman-compose up -d     # (hoặc: podman compose up -d)
+# or with Podman Compose:
+podman-compose up -d
 
-# Kiểm tra trạng thái các container đang chạy
-docker compose ps        # (hoặc: podman-compose ps)
+# Verify containers are healthy
+docker compose ps
 ```
-*(💡 Mẹo: Nếu máy bạn dùng Podman và chưa có sẵn lệnh `podman-compose`, bạn có thể cài nhanh bằng `pip install podman-compose`).*
 
-- **Redis Stream Broker**: Lắng nghe tại cổng `localhost:6379`.
-- **MinIO S3 API Endpoint**: Lắng nghe tại cổng `http://localhost:9000`.
-- **MinIO Web Console (Giao diện Quản trị)**: Truy cập trình duyệt tại `http://localhost:9001`:
-  - **Tài khoản mặc định**: `minioadmin`
-  - **Mật khẩu mặc định**: `minioadmin`
-  - Hai bucket `ocr-inbound` và `ocr-artifacts` được tự động khởi tạo khi container bật lên.
+- **MinIO S3 API:** `http://localhost:9000`
+- **MinIO Web Console:** `http://localhost:9001` (default credentials: `minioadmin` / `minioadmin`)
 
-Để dừng hạ tầng khi hoàn tất công việc:
+To stop containers:
 ```bash
 docker compose down
 ```
 
-#### Cách 2: Cài đặt & Khởi chạy trực tiếp trên máy (Không dùng Docker)
-Nếu không sử dụng Docker, bạn có thể cài đặt trực tiếp trên hệ thống:
+### 3.2. Launch the 3-Worker Cluster
 
-**Trên Ubuntu / Debian:**
-```bash
-# 1. Cài đặt và bật Redis Server
-sudo apt update && sudo apt install redis-server -y
-sudo systemctl start redis-server
+- **Worker 1 (`worker_splitter.py`):** Consumes `stream:tasks:split`, streams PDFs/images in memory from MinIO `ocr-inbound`, renders pages (`render_scale=1.5` default), enforces backpressure, and dispatches page tasks to Fair Queuing streams (`high` / `normal` / `bulk`).
+- **Worker 2 (`worker_ocr.py`):** Prioritizes `stream:tasks:ocr:high` → `stream:tasks:ocr` → `stream:tasks:ocr:bulk`, runs `VietnameseOcrPipeline`, records idempotent completion via Lua `SADD`, and triggers post-processing on the final page.
+- **Worker 3 (`worker_postprocess.py`):** Aggregates completed pages in memory, computes telemetry, builds in-memory `.zip` archives via `SpooledTemporaryFile`, uploads artifacts to `ocr-artifacts`, generates SigV4 presigned URLs, and dispatches adaptive HMAC-SHA256 webhooks.
 
-# 2. Cài đặt và khởi chạy MinIO Server
-wget https://dl.min.io/server/minio/release/linux-amd64/minio
-chmod +x minio
-mkdir -p /tmp/minio_data/ocr-inbound /tmp/minio_data/ocr-artifacts
-MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin ./minio server /tmp/minio_data --console-address :9001
-```
-
-**Trên macOS:**
-```bash
-# 1. Cài đặt và bật Redis Server
-brew install redis minio/stable/minio
-brew services start redis
-
-# 2. Khởi chạy MinIO Server
-mkdir -p /tmp/minio_data/ocr-inbound /tmp/minio_data/ocr-artifacts
-MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin minio server /tmp/minio_data --console-address :9001
-```
-
-### 3.2. Khởi chạy Cụm 3 Workers Phân Tán
-
-Hệ thống phân tán V3 bao gồm 3 Workers chuyên trách:
-1. **Worker 1 (Splitter Worker)**: Phân tách tài liệu PDF/ảnh, đưa trang vào bộ nhớ đệm và fan-out task tới Redis Stream `stream:tasks:ocr`.
-2. **Worker 2 (OCR & Layout Engine)**: Thực thi DBNet Detection, VietOCR Recognition và PP-DocLayout-S bóc tách hình ảnh.
-3. **Worker 3 (Postprocessor & Aggregator)**: Đóng gói kết quả 5 phần, tạo file ZIP, tải artifacts lên MinIO và phát sinh Presigned SigV4 URLs.
-
-#### Lựa chọn A — Khởi chạy đồng thời cả 3 Workers bằng 1 lệnh duy nhất (Khuyến nghị):
+#### Option A — Single-Command Supervisor (Recommended)
 ```bash
 python run_workers.py
 ```
-*Tùy chọn nâng cao:*
-- Chạy với nhiều worker OCR song song: `python run_workers.py --ocr-workers 2`
-- Kiểm tra sức khỏe kết nối & hàng đợi: `python run_workers.py status`
-- Dọn dẹp sạch sẽ hàng đợi và thư mục đĩa tạm: `python run_workers.py clean`
+*Useful subcommands & flags:*
+- Scale concurrent OCR engine processes: `python run_workers.py --ocr-workers 2`
+- Inspect Redis Stream depths, worker heartbeats & MinIO connectivity: `python run_workers.py status`
+- Purge stale Redis queues, job state, and orphan staging directories: `python run_workers.py clean`
 
-#### Lựa chọn B — Khởi chạy riêng lẻ từng Worker trên từng Terminal (Dành cho Debug / Giám sát):
-- **Terminal 1 (Worker 1 - Splitter):**
-  ```bash
-  python -m distributed.worker_splitter
-  ```
-- **Terminal 2 (Worker 2 - OCR Engine):**
-  ```bash
-  python -m distributed.worker_ocr
-  ```
-- **Terminal 3 (Worker 3 - Postprocessor):**
-  ```bash
-  python -m distributed.worker_postprocess
-  ```
+#### Option B — Individual Worker Terminals (Debugging / Multi-Node)
+```bash
+# Terminal 1: Splitter Worker
+python -m distributed.worker_splitter
+
+# Terminal 2: OCR Engine Worker
+python -m distributed.worker_ocr
+
+# Terminal 3: Postprocessor & Webhook Worker
+python -m distributed.worker_postprocess
+```
 
 ---
 
-## 4. Hướng dẫn Chạy Test trên Dòng lệnh (Terminal CLI - `main.py`)
+## 4. Command-Line Usage (`main.py`)
 
-Giao diện dòng lệnh `main.py` hỗ trợ đầy đủ cả hai chế độ thực thi:
+Run `python main.py --help` to inspect all options:
 
-### 4.1. Chạy Chế độ Trực tiếp (Standalone — Không cần Redis / MinIO)
+| CLI Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--input`, `-i` | `None` | Path to a PDF, single image, or directory of documents |
+| `--file-id FILE_ID` | `None` | Pre-uploaded MinIO object key in `ocr-inbound` (Distributed Pull-by-ID) |
+| `--output`, `--output-dir`, `-o` | `output` (or `OCR_OUTPUT_DIR`) | Root directory for structured outputs |
+| `--pages`, `-p` | `None` (all pages) | Page range specification for PDFs (e.g., `'1-5'`, `'1,3,5'`, `'2'`) |
+| `--scale`, `-s` | `1.5` | PDF render scale (`1.5` ≈ 110 DPI default; `2.0` ≈ 147 DPI) |
+| `--export-structure` / `--no-export-structure` | `True` (`--export-structure`) | Enable/disable standardized 5-part output directory structure |
+| `--no-figures` | `False` | Disable cropping and saving embedded figures/charts |
+| `--include-figure-text` / `--no-figure-text` | `True` (`--include-figure-text`) | **Dual Export Mode:** include or strip text inside figures from main output text (cleaner for RAG/LLM) |
+| `--hybrid-code`, `--enable-hybrid-routing` | `False` | Route `algorithm`/code blocks to Latin CTC recognizer while keeping prose on VietOCR |
+| `--save-visualizations` / `--no-visualizations` | `False` (`--no-visualizations`) | Save annotated bounding box images (`02_annotated_boxes`); disabled by default to save RAM & storage |
+| `--zip` | `False` | Package each document's output folder into a `<doc>_complete.zip` archive |
+| `--mode` | `standalone` | Execution mode: `standalone` or `distributed` |
+| `--distributed` | — | Shorthand for `--mode distributed` |
+| `--priority` | `normal` | Fair Queuing priority for distributed jobs: `high`, `normal`, or `bulk` |
+| `--job-status REQUEST_ID` | `None` | Query real-time status of a distributed job via `DistributedOcrClient.get_job_status()` |
 
-Chế độ mặc định xử lý tức thì in-process:
+### 4.1. Standalone Mode Examples (No Redis / MinIO Required)
 
 ```bash
-# 1. Chạy thử nghiệm trên 1 file ảnh
+# 1. Process a single image
 python main.py --input path/to/image.png --output-dir output/
 
-# 2. Chạy thử nghiệm trên 1 file PDF (tự động nhận diện toàn bộ số trang)
+# 2. Process a PDF with standard V3.2 settings (scale=1.5)
 python main.py --input path/to/document.pdf --output-dir output/
 
-# 3. Chỉ định khoảng trang cụ thể cần xử lý trong PDF (ví dụ: từ trang 1 đến trang 5)
-python main.py --input path/to/document.pdf --pages 1-5 --output-dir output/
+# 3. Process specific pages cleanly for RAG/LLM ingestion (exclude text inside figures)
+python main.py --input path/to/document.pdf --pages 1-5 --no-figure-text --output-dir output/
 
-# 4. Quét và xử lý hàng loạt toàn bộ file trong một thư mục
-python main.py --input path/to/folder_of_docs/ --output-dir output/
+# 4. Enable Hybrid Code Recognizer for documents with code snippets
+python main.py --input path/to/code_document.pdf --hybrid-code --output-dir output/
 
-# 5. Tự động đóng gói kết quả thành file .zip tiện lợi
-python main.py --input path/to/document.pdf --output-dir output/ --zip
+# 5. Batch-process a folder and create a .zip archive per document
+python main.py --input path/to/folder_of_docs/ --output-dir output/ --zip
 ```
 
-### 4.2. Chạy Chế độ Phân tán 3-Workers (Distributed V3 — Qua Redis Streams & MinIO)
+### 4.2. Distributed 3-Worker Mode Examples
 
-*(Đảm bảo hạ tầng Docker và cụm `python run_workers.py` đang hoạt động)*
-
-Thêm cờ `--mode distributed` (hoặc cờ ngắn `--distributed`):
+*(Requires `docker compose up -d` and `python run_workers.py` running)*
 
 ```bash
-# 1. Gửi 1 file PDF vào cụm phân tán và theo dõi tiến độ thời gian thực
-python main.py --input path/to/document.pdf --output-dir output/ --mode distributed
+# 1. Submit a local PDF directly with high priority
+python main.py --input path/to/document.pdf --output-dir output/ --distributed --priority high
 
-# 2. Xử lý đồng thời cả thư mục nhiều tài liệu để kiểm nghiệm khả năng chịu tải đa yêu cầu
-python main.py --input path/to/folder_of_docs/ --output-dir output/ --distributed
+# 2. Trigger via MinIO Pull-by-ID contract
+python main.py --file-id inbound/finance_report_2026.pdf --distributed --output-dir output/
 
-# 3. Phân tán kèm tự động đóng gói file ZIP hoàn chỉnh
-python main.py --input path/to/document.pdf --output-dir output/ --distributed --zip
+# 3. Distributed run with Dual Export Mode, visual bounding box overlays, and ZIP export
+python main.py --input path/to/document.pdf --distributed --no-figure-text --save-visualizations --zip
+
+# 4. Submit a batch directory to the background bulk queue
+python main.py --input path/to/folder_of_docs/ --distributed --priority bulk
+
+# 5. Check job status by Request ID
+python main.py --job-status req_1730000000_abcdef
 ```
 
-### 4.3. Cấu trúc Thư mục Kết quả Tự động Sinh ra (5 Phần Chuẩn Hóa)
-
-Sau khi xử lý thành công, kết quả của mỗi tài liệu sẽ được tổ chức ngăn nắp tại `output/<ten_tai_lieu>/`:
+### 4.3. Output Directory Structure
 
 ```text
-output/<ten_tai_lieu>/
-├── 01_original_pages/     # Ảnh gốc từng trang được render sắc nét (~147 DPI)
+output/<document_stem>/
+├── 01_original_pages/            # Rendered original pages (default scale 1.5x ≈ 110 DPI)
 │   ├── page_0001.png
 │   └── page_0002.png
-├── 02_annotated_boxes/    # Ảnh trực quan hóa Bounding Boxes
-│   ├── page_0001_boxes.png  # (Xanh lá: Text OCR | Cam: Hình ảnh/Bố cục PP-DocLayout-S)
-│   └── page_0002_boxes.png
-├── 03_extracted_figures/  # Toàn bộ hình ảnh, biểu đồ, sơ đồ minh họa được cắt riêng lẻ
-│   ├── page_0001_fig_00.png
-│   └── page_0001_fig_01.png
-├── 04_extracted_text/     # Toàn bộ văn bản trích xuất
-│   ├── page_0001.txt      # Văn bản riêng của từng trang
+├── 02_annotated_boxes/           # Bounding box overlays (when --save-visualizations is enabled)
+│   ├── page_0001.png             # (Green: Text OCR | Blue: PP-DocLayout-S blocks | Red-orange: Figures)
+│   └── page_0002.png
+├── 03_extracted_figures/         # Cropped figures, diagrams, and charts
+│   ├── page_0001_fig_01_image.png
+│   └── page_0001_fig_02_chart.png
+├── 04_extracted_text/            # Extracted UTF-8 plain text
+│   ├── page_0001.txt
 │   ├── page_0002.txt
-│   └── <ten_tai_lieu>_full.txt # Văn bản hợp nhất toàn bộ tài liệu
-├── summary_telemetry.json # Báo cáo đo lường chi tiết (Layout, Det, Rec latencies, CPU/RAM, thống kê)
-└── <ten_tai_lieu>_complete.zip # File ZIP trọn bộ đóng gói 1-click (khi dùng cờ --zip)
+│   └── <document_stem>_full_text.txt
+├── summary_telemetry.json        # Detailed per-stage latency, box/word/char counts, hardware profile & figure text
+└── <document_stem>_complete.zip  # One-click ZIP bundle (when --zip is enabled)
 ```
 
 ---
 
-## 5. Hướng dẫn Chạy Giao diện Web Demo (`app_demo.py`)
+## 5. Interactive Web Demo (`app_demo.py`)
 
-Hệ thống tích hợp sẵn ứng dụng Web tương tác hiện đại bằng Streamlit, cho phép xem kết quả trực quan và theo dõi trạng thái hệ thống trong thời gian thực.
+The repository includes a Streamlit web interface featuring a **4-Tier Multi-File Architecture** supporting simultaneous mixed uploads (PDFs and images):
 
-### Bước 1: Khởi chạy ứng dụng Web
 ```bash
 streamlit run app_demo.py
 ```
-Ứng dụng sẽ tự động mở trên trình duyệt tại: `http://localhost:8501`.
 
-### Bước 2: Trải nghiệm các tính năng trên giao diện
-1. **Lựa chọn Chế độ Thực thi trên Sidebar:**
-   - **⚡ Chế độ Trực tiếp (Standalone V2 In-Memory)**: Xử lý trực tiếp, không cần bật Redis hay MinIO.
-   - **🚀 Chế độ Phân tán 3-Workers (Distributed Redis Streams + MinIO V3)**: Bảng trạng thái cụm sẽ tự động kiểm tra tình trạng kết nối của Redis, MinIO và các Workers.
-2. **Kéo thả Tải lên Tài liệu:** Hỗ trợ cùng lúc 1 hoặc nhiều file PDF và hình ảnh (`.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`).
-3. **Tùy chỉnh thông số:** Chọn khoảng trang PDF cần quét, hệ số render scale (`1.5` hoặc `2.0`), bật/tắt bóc tách hình ảnh.
-4. **Bấm "Bắt đầu Nhận diện OCR":** Theo dõi thanh tiến trình thời gian thực và đo lường độ trễ từng khâu (Layout detection, Text detection, Recognition, Tải MinIO).
-5. **Xem kết quả trực quan Side-by-Side:**
-   - **Cột Trái**: Ảnh tài liệu với bounding box trực quan sắc nét.
-   - **Cột Phải**: Văn bản tiếng Việt nhận dạng đầy đủ dấu, hỗ trợ 1 nút bấm sao chép (copy) toàn văn.
-   - **Thư viện Hình ảnh**: Duyệt và phóng to từng sơ đồ, bảng biểu, hình minh họa được bóc tách.
-6. **Tải về kết quả:** Nhấp nút **"Tải Trọn Bộ Kết Quả (ZIP)"** hoặc nhấp vào các đường dẫn **MinIO Presigned URLs (SigV4)** an toàn.
+Open `http://localhost:8501` in your browser:
+
+1. **Execution Mode Selector (Sidebar):**
+   - **Standalone Local Engine:** Runs directly in process without Redis or MinIO.
+   - **Distributed 3-Workers (Redis Streams + MinIO V3.2):** Verifies cluster health (`redis`, `minio`, worker heartbeats), selects queue priority (`auto` / `high` / `normal` / `bulk`), and streams live progress.
+2. **Multi-File Uploader:** Drag and drop multiple PDFs and standalone images in a single batch.
+3. **4-Tier Result Explorer:**
+   - **Tier 1 (Batch Overview):** Aggregate document count, total pages, wall-clock duration, average throughput (PPM), and a batch-wide `.zip` download button.
+   - **Tier 2 (Document Switcher):** Interactive document selector (`st.selectbox`) with status badges and per-file runtime stats.
+   - **Tier 3 (Per-Document Telemetry & Export):** Stage latency breakdown, text box & figure counts, Vietnamese character ratio, output tree preview, and single-document `.zip` export.
+   - **Tier 4 (Per-Page Side-by-Side Viewer):** Left panel displays reading-order annotated images (from 2-level Layout-Guided XY-Cut) or raw page toggle; right panel provides clean reading text, figure text, and JSON metadata tabs.
 
 ---
 
-## 6. Cấu trúc Dự án & Tùy chỉnh Cấu hình (`.env`)
+## 6. Accuracy & Empirical Benchmarks (V3.2 Production)
 
-### 6.1. Sơ đồ Cấu trúc Mã nguồn
+Evaluated using normalized Levenshtein distance across an internal benchmark corpus of **1,722 pages spanning 18 textbooks and documents** (`1,162` Dev pages across 10 books + `560` Blind Holdout pages across 8 unseen books):
+
+| Evaluation Metric | Baseline (V3.1) | V3.2 Production | Improvement |
+| :--- | :---: | :---: | :---: |
+| **Overall Weighted Word Accuracy (1,722p)** | 85.89% | **87.24%** | **+1.35 pp** |
+| **Overall Median Word Accuracy (1,722p)** | 90.03% | **91.38%** | **+1.35 pp** |
+| **Overall Weighted Char Accuracy (1,722p)** | 90.78% | **91.81%** | **+1.03 pp** |
+| **Blind Holdout Word Accuracy (560p / 8 unseen books)** | 86.65% | **87.92%** | **+1.27 pp** (91.65% generalization, 18/18 books improved) |
+| **Standalone vs. 3-Worker Decoupling Parity** | — | **0.0000 pp delta** | Identical accuracy across all 1,722 pages |
+
+---
+
+## 7. Programmatic API, Project Structure & Configuration
+
+### 7.1. Job Status HTTP Endpoint & Python SDK
+
+- **HTTP Endpoints (`distributed/mock_backend.py`):** `GET /jobs/{id}` and `GET /api/v1/jobs/{id}` return `status`, `postprocess_status`, `total_pages`, `completed_pages`, `failed_pages`, `artifacts_ready`, `urls`, and `summary` (plus `POST /api/v1/ocr-webhook` and `GET /health`).
+- **Python Client (`distributed/client.py`):**
+  ```python
+  from distributed.client import DistributedOcrClient
+
+  client = DistributedOcrClient()
+  status = await client.get_job_status("req_1730000000_abcdef")
+  ```
+
+### 7.2. Repository Structure
 
 ```text
 .
-├── ocr_pipeline/              # Module Pipeline OCR Lõi (Standalone & Engine chung)
-│   ├── config.py              # Dynamic Hardware Auto-Profiling & cấu hình OcrConfig
-│   ├── detector.py            # PaddleOCR PP-OCRv6 DBNet Text Detection & Orientation
-│   ├── recognizer.py          # VietOCR VGG-Seq2Seq PyTorch Text Recognition Engine
-│   ├── layout_detector.py     # PP-DocLayout-S ONNX Runtime Document Layout Analysis
-│   ├── geometry.py            # Xử lý hình học, cắt ảnh, vẽ bounding box, associate
-│   ├── filters.py             # Bộ lọc hình học & heuristic box filter
-│   ├── postprocessor.py       # Khử lặp n-gram & chuẩn hóa văn bản
-│   ├── exporter.py            # Xuất cấu trúc 5 phần chuẩn hóa & nén ZIP
-│   └── pipeline.py            # Lớp điều phối cấp cao VietnameseOcrPipeline
-├── distributed/               # Phân hệ Kiến trúc Phân tán Đa yêu cầu 3-Workers (V3)
-│   ├── config.py              # Cấu hình DistributedSettings (Redis, MinIO, Staging, Webhook)
-│   ├── redis_coordinator.py   # Quản lý Redis Streams, Groups, Jobs & Pending Tasks
-│   ├── lua_scripts.py         # 3 kịch bản Redis Lua nguyên tử (Task Claiming, Ack, Purge)
-│   ├── minio_storage.py       # Quản lý S3 Storage, Upload đa luồng & Presigned SigV4
-│   ├── disk_staging.py        # Quản lý thư mục đĩa tạm trung gian & cơ chế tự dọn dẹp
-│   ├── webhook_dispatcher.py  # Dispatcher HTTP Webhook gửi kết quả hoàn thành với HMAC
-│   ├── cluster_manager.py     # Supervisor quản lý vòng đời 3-Workers tập trung
-│   ├── client.py              # DistributedOcrClient gửi tác vụ và nhận kết quả
-│   ├── worker_splitter.py     # Worker 1: Phân rã PDF/ảnh & Redis fan-out
-│   ├── worker_ocr.py          # Worker 2: OCR & Layout Analysis Engine
-│   └── worker_postprocess.py  # Worker 3: Tổng hợp, nén ZIP, upload MinIO & Webhook
+├── ocr_pipeline/               # Core OCR & Layout Analysis Engine (Shared by Standalone & Worker 2)
+│   ├── config.py               # Dynamic Hardware Auto-Profiling & OcrConfig dataclass
+│   ├── detector.py             # PaddleOCR PP-OCRv6 DBNet + PP-LCNet page orientation voting
+│   ├── recognizer.py           # VietOCR VGG-Seq2Seq & HybridRecognizer (Latin CTC + VietOCR)
+│   ├── layout_detector.py      # PP-DocLayout-S ONNX Runtime (figure extraction & 16 text layout classes)
+│   ├── geometry.py             # Perspective transforms, bounding box rendering & 2D coordinate mapping
+│   ├── filters.py              # Long-line aspect-ratio protection & 2-level Layout-Guided XY-Cut
+│   ├── postprocessor.py        # 6 deterministic Vietnamese punctuation rules + Code/URL Syntax Guard
+│   ├── exporter.py             # Standardized 5-part folder & ZIP exporter
+│   └── pipeline.py             # High-level VietnameseOcrPipeline orchestrator
+├── distributed/                # Distributed 3-Worker Architecture (Redis Streams + MinIO Zero-Disk)
+│   ├── config.py               # DistributedSettings (Redis, MinIO, Zero-Disk, Fair Queuing, Watchdog, Webhook)
+│   ├── redis_coordinator.py    # Redis Streams manager (high/normal/bulk), Job Watchdog & backpressure
+│   ├── lua_scripts.py          # Atomic Lua scripts (idempotent SADD page counting & TTL management)
+│   ├── minio_storage.py        # DualClientMinioManager (adaptive in-memory/spooled streaming & SigV4 URLs)
+│   ├── disk_staging.py         # Disk staging manager & fallback aggregator
+│   ├── webhook_dispatcher.py   # Resilient HTTPX webhook sender with HMAC-SHA256 & exponential backoff
+│   ├── mock_backend.py         # Reference webhook receiver & GET /jobs/{id} server
+│   ├── cluster_manager.py      # Multi-worker lifecycle supervisor
+│   ├── client.py               # DistributedOcrClient (submit, Pull-by-ID, poll status, in-memory fetch)
+│   ├── profiling_overhead.py   # Distributed profiling & overhead benchmarking helpers
+│   ├── worker_splitter.py      # Worker 1: Document ingestion, adaptive PDF rendering & Fair Queuing fan-out
+│   ├── worker_ocr.py           # Worker 2: Inference worker, SADD accounting & postprocess trigger
+│   └── worker_postprocess.py   # Worker 3: Page aggregation, ZIP bundling, MinIO upload & adaptive slim webhook
 ├── models/
-│   └── pp-doclayout-s.onnx    # Trọng số mô hình PP-DocLayout-S ONNX siêu nhẹ (4.7 MB)
-├── docker-compose.yml         # File Docker Compose khởi chạy Redis 7 & MinIO
-├── run_workers.py             # Trình quản lý & khởi chạy cụm 3 Workers phân tán
-├── main.py                    # Giao diện dòng lệnh CLI (Standalone & Distributed)
-├── app_demo.py                # Giao diện Web Demo Streamlit trực quan
-├── requirements.txt           # Danh mục thư viện Python phụ thuộc
-└── .env.example               # Mẫu thiết lập biến môi trường tùy chỉnh
+│   └── pp-doclayout-s.onnx     # Bundled PP-DocLayout-S ONNX model (4.7 MB)
+├── docker-compose.yml          # Redis 7 (AOF+RDB) & MinIO + ILM auto-expiry container stack
+├── run_workers.py              # CLI supervisor for the 3-worker cluster (run / status / clean)
+├── main.py                     # Unified CLI entrypoint (Standalone & Distributed)
+├── app_demo.py                 # 4-Tier Multi-File Streamlit Web UI
+├── requirements.txt            # Python dependencies
+└── .env.example                # Environment variable template
 ```
 
-### 6.2. Bảng Tùy biến Cấu hình Môi trường (`.env`)
+### 7.3. Environment Variables (`.env`)
 
-Sao chép `.env.example` thành `.env` để điều chỉnh khi cần ghi đè các giá trị mặc định:
+Copy `.env.example` to `.env` to override any default setting:
 
-| Biến Môi Trường | Giá Trị Mặc Định | Mô Tả Chức Năng |
+| Environment Variable | Default | Description |
 | :--- | :--- | :--- |
-| **`OCR_CPU_THREADS`** | `auto` | Số luồng CPU chung (hoặc dùng thuật toán tự động tính theo số nhân thực tế) |
-| **`OCR_DET_THREADS`** | `6` (trên 4C/8T) | Số luồng CPU phân bổ riêng cho Text Detection DBNet |
-| **`OCR_ORI_THREADS`** | `4` (trên 4C/8T) | Số luồng CPU cho bộ phân loại hướng dòng chữ PP-LCNet |
-| **`OCR_LAYOUT_THREADS`** | `4` (trên 4C/8T) | Số luồng CPU cho PP-DocLayout-S ONNX Runtime |
-| **`OCR_TORCH_THREADS`** | `4` (trên 4C/8T) | Số luồng CPU cho VietOCR PyTorch Recognition |
-| **`OCR_RENDER_SCALE`** | `2.0` | Hệ số render PDF (`2.0` ~ 147 DPI; `1.5` ~ 110 DPI) |
-| **`OCR_ENABLE_FIGURES`** | `true` | Bật/tắt phân hệ bóc tách hình ảnh, sơ đồ minh họa (`true` / `false`) |
-| **`OCR_LAYOUT_THRESHOLD`**| `0.40` | Ngưỡng tin cậy tối thiểu để nhận diện hộp bố cục (0.0 - 1.0) |
-| **`OCR_OUTPUT_DIR`** | `output` | Thư mục xuất bản kết quả mặc định |
-| **`REDIS_URL`** | `redis://localhost:6379/0` | Đường dẫn kết nối Redis Stream Broker |
-| **`MINIO_INTERNAL_ENDPOINT`**| `localhost:9000` | Địa chỉ S3 nội bộ của MinIO để các Workers upload dữ liệu |
-| **`MINIO_PUBLIC_ENDPOINT`** | `localhost:9000` | Địa chỉ công khai dùng để sinh Presigned URLs cho Client/Web |
-| **`MINIO_ACCESS_KEY`** | `minioadmin` | Access Key đăng nhập MinIO (khớp với docker-compose.yml) |
-| **`MINIO_SECRET_KEY`** | `minioadmin` | Secret Key đăng nhập MinIO (khớp với docker-compose.yml) |
-| **`MINIO_INBOUND_BUCKET`** | `ocr-inbound` | Tên bucket MinIO chứa tài liệu đầu vào |
-| **`MINIO_ARTIFACTS_BUCKET`**| `ocr-artifacts` | Tên bucket MinIO lưu trữ sản phẩm đầu ra hoàn chỉnh |
-| **`OCR_STAGING_DIR`** | `/tmp/ocr_staging` | Thư mục đĩa tạm trung gian tốc độ cao giữa Worker 1 và Worker 2 |
-| **`SPLITTER_PIPELINE_BATCH_SIZE`** | `5` | Kích thước batch pipeline khi Splitter đẩy tác vụ trang vào Redis Stream |
-| **`MINIO_UPLOAD_WORKERS`** | `16` | Số luồng song song dùng để upload dữ liệu lên MinIO |
-| **`WEBHOOK_TIMEOUT_SECONDS`**| `30` | Thời gian timeout khi gửi webhook thông báo kết quả hoàn thành |
-| **`WEBHOOK_MAX_RETRIES`** | `3` | Số lần gửi lại tối đa khi webhook gặp lỗi mạng, timeout hoặc HTTP 5xx |
-| **`WEBHOOK_BACKOFF_FACTOR`** | `0.5` | Hệ số lùi hàm mũ (Exponential Backoff) giữa các lần thử lại webhook |
-| **`WEBHOOK_MAX_CONNECTIONS`** | `50` | Số kết nối HTTP tối đa trong Connection Pool của Webhook Dispatcher |
-| **`WEBHOOK_MAX_KEEPALIVE_CONNECTIONS`** | `10` | Số kết nối Keep-Alive tối đa được duy trì trong Pool để tái sử dụng |
+| **`OCR_CPU_THREADS`** | `auto` | Global CPU thread override (or alias for VietOCR PyTorch threads) |
+| **`OCR_DET_THREADS`** | `4` (on 4C/8T) | CPU threads for PP-OCRv6 DBNet text detection |
+| **`OCR_ORI_THREADS`** | `4` (on 4C/8T) | CPU threads for PP-LCNet orientation classifier |
+| **`OCR_LAYOUT_THREADS`** | `4` (on 4C/8T) | CPU threads for PP-DocLayout-S ONNX Runtime |
+| **`OCR_TORCH_THREADS`** | `4` (on 4C/8T) | CPU threads for VietOCR PyTorch recognition |
+| **`OCR_RENDER_SCALE`** | `1.5` | PDF render scale (`1.5` ≈ 110 DPI; `2.0` ≈ 147 DPI) |
+| **`OCR_INCLUDE_FIGURE_TEXT`** | `true` | Dual Export Mode (`true`: merge figure text; `false`: isolate for RAG/LLM) |
+| **`OCR_ENABLE_HYBRID_ROUTING`** | `false` | Route `algorithm`/code layout blocks to Latin CTC recognizer |
+| **`OCR_ENABLE_FIGURES`** | `true` | Enable/disable figure & chart extraction (`true` / `false`) |
+| **`OCR_LAYOUT_THRESHOLD`** | `0.40` | Minimum confidence score for layout detection (`0.0`–`1.0`) |
+| **`OCR_OUTPUT_DIR`** | `output` | Default output root directory |
+| **`REDIS_BIND_ADDR`** | `127.0.0.1` | Host bind address for Docker Redis service |
+| **`REDIS_HOST`** | `localhost` | Redis server hostname |
+| **`REDIS_PORT`** | `6379` | Redis server port |
+| **`REDIS_DB`** | `0` | Redis database index |
+| **`REDIS_PASSWORD`** | *(empty)* | Optional Redis password |
+| **`REDIS_URL`** | `redis://localhost:6379/0` | Full Redis connection URI |
+| **`REDIS_MAX_CONNECTIONS`** | `50` | Maximum Redis connection pool size |
+| **`SPLITTER_PIPELINE_BATCH_SIZE`** | `5` | Redis pipeline batch size when Worker 1 fans out page tasks |
+| **`MINIO_BIND_ADDR`** | `127.0.0.1` | Host bind address for Docker MinIO service |
+| **`MINIO_API_PORT`** | `9000` | MinIO S3 API port |
+| **`MINIO_CONSOLE_PORT`** | `9001` | MinIO Web Console port |
+| **`MINIO_ROOT_USER`** | `minioadmin` | MinIO root admin username (Docker init) |
+| **`MINIO_ROOT_PASSWORD`** | `minioadmin` | MinIO root admin password (Docker init) |
+| **`MINIO_INTERNAL_ENDPOINT`** | `localhost:9000` | Internal MinIO S3 endpoint for worker traffic |
+| **`MINIO_PUBLIC_ENDPOINT`** | `localhost:9000` | Public MinIO endpoint used to sign Presigned URLs |
+| **`MINIO_ACCESS_KEY`** | `minioadmin` | MinIO S3 access key for Python clients/workers |
+| **`MINIO_SECRET_KEY`** | `minioadmin` | MinIO S3 secret key for Python clients/workers |
+| **`MINIO_INTERNAL_SECURE`** | `false` | Use HTTPS for internal MinIO endpoint |
+| **`MINIO_PUBLIC_SECURE`** | `false` | Use HTTPS for public MinIO endpoint |
+| **`MINIO_REGION`** | `us-east-1` | S3 region name for MinIO presigned signatures |
+| **`MINIO_INBOUND_BUCKET`** | `ocr-inbound` | Bucket storing inbound source documents |
+| **`MINIO_ARTIFACTS_BUCKET`** | `ocr-artifacts` | Bucket storing processed OCR artifacts |
+| **`MINIO_INBOUND_PREFIX`** | `inbound` | Object key prefix for inbound uploads |
+| **`MINIO_ARTIFACTS_EXPIRE_DAYS`** | `1` | ILM auto-expiration window (days) for `ocr-artifacts` |
+| **`MINIO_UPLOAD_WORKERS`** | `16` | Thread pool size for parallel MinIO uploads |
+| **`OCR_STORAGE_MODE`** | `minio` | Distributed storage mode: `minio` (Zero-Disk default) or `local`/`disk` |
+| **`OCR_ZERO_DISK_MODE`** | `true` | Enforce in-memory processing with zero intermediate files in `/tmp` |
+| **`OCR_MAX_INPUT_FILE_MB`** | `0` | Hard input size cap in MB (`0` = adaptive unlimited via `BytesIO`/`SpooledTemporaryFile`) |
+| **`OCR_RAM_STREAM_BUDGET_RATIO`** | `0.15` | Max fraction of available RAM (`15%`) allocated to in-memory stream buffers |
+| **`OCR_SPOOLED_PDF_THRESHOLD_MB`** | `50` | Threshold (MB) before switching from pure `BytesIO` to `SpooledTemporaryFile` |
+| **`OCR_SAVE_VISUALIZATIONS`** | `false` | Disable bounding-box overlays by default to save RAM & MinIO bandwidth |
+| **`OCR_ORPHAN_SWEEP_INTERVAL_MINUTES`** | `15` | Sweep interval (minutes) for orphan disk staging cleanup |
+| **`OCR_ORPHAN_TTL_MINUTES`** | `30` | Maximum age (minutes) before orphan staging files are reaped |
+| **`OCR_STAGING_DIR`** | `/tmp/ocr_staging` | Staging path used only in `local`/`disk` fallback mode |
+| **`SHORT_DOCUMENT_PAGE_THRESHOLD`** | `5` | Max pages to automatically route documents into `stream:tasks:ocr:high` |
+| **`OCR_BACKPRESSURE_QUEUE_DEPTH`** | `5000` | Queue depth threshold for Worker 1 → Worker 2 backpressure throttling |
+| **`JOB_COMPLETED_TTL_SECONDS`** | `86400` | Redis job state retention TTL after completion (24 hours) |
+| **`JOB_TIMEOUT_SECONDS`** | `600.0` | Base Watchdog fallback timeout in seconds (`0` disables hard cap) |
+| **`JOB_STALL_TIMEOUT_SECONDS`** | `300.0` | Idle stall timeout (triggers only if zero pages complete within window; `0` disables) |
+| **`JOB_PER_PAGE_TIMEOUT_SECONDS`** | `30.0` | Dynamic per-page budget added for queued jobs waiting in backlog |
+| **`WEBHOOK_TIMEOUT_SECONDS`** | `30.0` | HTTP request timeout for webhook delivery |
+| **`WEBHOOK_MAX_RETRIES`** | `5` | Maximum retry attempts on network errors, timeouts, or HTTP 5xx |
+| **`WEBHOOK_BACKOFF_FACTOR`** | `1.0` | Exponential backoff multiplier between webhook retries |
+| **`WEBHOOK_MAX_CONNECTIONS`** | `50` | Maximum HTTP connection pool size for webhook dispatcher |
+| **`WEBHOOK_MAX_KEEPALIVE_CONNECTIONS`** | `10` | Maximum keep-alive connections retained in pool |
+| **`WEBHOOK_MAX_PAYLOAD_KB`** | `512` | Max webhook JSON size (KB); exceeding triggers `payload_mode: "slim"` (`pages: []`, `pages_in_telemetry_url: True`) to prevent `HTTP 413` |
 
 ---
 
-## 7. Giấy phép Bản quyền (License)
+## 8. License
 
-Dự án được phân phối theo giấy phép mã nguồn mở **Apache License 2.0**. Xem chi tiết tại tệp [LICENSE](LICENSE).
+Distributed under the **Apache License 2.0**. See [LICENSE](LICENSE) for full details.

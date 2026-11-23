@@ -7,6 +7,7 @@ Poison-Pill Detection, and Job State tracking.
 import asyncio
 import json
 import logging
+from pathlib import Path
 import shutil
 import time
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -76,6 +77,8 @@ class RedisStreamCoordinator:
         group_mappings = [
             (self.settings.stream_tasks_split, self.settings.group_splitter),
             (self.settings.stream_tasks_ocr, self.settings.group_ocr),
+            (self.settings.stream_tasks_ocr_high, self.settings.group_ocr),
+            (self.settings.stream_tasks_ocr_bulk, self.settings.group_ocr),
             (self.settings.stream_jobs_postprocess, self.settings.group_postprocess),
             (self.settings.stream_tasks_dead_letter, self.settings.group_dlq),
         ]
@@ -112,6 +115,7 @@ class RedisStreamCoordinator:
         Initializes job metadata hash in Redis and sets TTL.
         """
         job_key = f"job:{request_id}"
+        now_str = f"{time.time():.6f}"
         mapping = {
             "request_id": request_id,
             "document_name": document_name,
@@ -124,7 +128,8 @@ class RedisStreamCoordinator:
             "create_zip": str(create_zip).lower(),
             "priority": priority,
             "staging_dir": staging_dir,
-            "created_at": f"{time.time():.6f}",
+            "created_at": now_str,
+            "last_activity_at": now_str,
         }
         await self.redis.hset(job_key, mapping=mapping)
         await self.redis.expire(job_key, self.settings.job_ttl_seconds)
@@ -145,33 +150,99 @@ class RedisStreamCoordinator:
         )
         return msg_id
 
-    async def add_ocr_page_task(self, payload: Dict[str, Any]) -> str:
-        """Publishes a single page OCR task to stream:tasks:ocr."""
+    def get_ocr_task_stream(self, total_pages: int, priority: str = "normal") -> str:
+        """
+        Determines the priority OCR stream to prevent Head-of-Line Blocking:
+        - Explicit 'high' priority -> stream_tasks_ocr_high
+        - Explicit 'low' or 'bulk' priority -> stream_tasks_ocr_bulk
+        - 'normal' / 'auto': short docs (<= short_document_page_threshold) -> high,
+          bulk docs (> 20 pages) -> bulk, otherwise standard stream_tasks_ocr.
+        """
+        p_lower = str(priority or "normal").strip().lower()
+        if p_lower == "high":
+            return self.settings.stream_tasks_ocr_high
+        elif p_lower in ("low", "bulk"):
+            return self.settings.stream_tasks_ocr_bulk
+        elif total_pages <= self.settings.short_document_page_threshold:
+            return self.settings.stream_tasks_ocr_high
+        elif total_pages > 20:
+            return self.settings.stream_tasks_ocr_bulk
+        return self.settings.stream_tasks_ocr
+
+    async def check_backpressure(
+        self, stream_name: Optional[str] = None, max_depth: Optional[int] = None
+    ) -> bool:
+        """
+        Checks whether the OCR queue is healthy or under backpressure.
+        Returns True if queue length < max_depth (healthy), False if congested.
+        """
+        if max_depth is None:
+            max_depth = self.settings.backpressure_max_queue_depth
+        if stream_name:
+            depth = await self.redis.xlen(stream_name)
+        else:
+            depth = 0
+            for s in (
+                self.settings.stream_tasks_ocr,
+                self.settings.stream_tasks_ocr_high,
+                self.settings.stream_tasks_ocr_bulk,
+            ):
+                try:
+                    depth += await self.redis.xlen(s)
+                except Exception:
+                    pass
+        return depth < max_depth
+
+    async def wait_for_backpressure(
+        self,
+        stream_name: Optional[str] = None,
+        max_depth: Optional[int] = None,
+        poll_interval: float = 0.05,
+        timeout: float = 60.0,
+    ) -> bool:
+        """
+        Pauses producer (Worker 1) until queue length drops below max_depth.
+        Returns True when healthy, False on timeout.
+        """
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if await self.check_backpressure(stream_name, max_depth):
+                return True
+            await asyncio.sleep(poll_interval)
+        return False
+
+    async def add_ocr_page_task(
+        self, payload: Dict[str, Any], stream_name: Optional[str] = None
+    ) -> str:
+        """
+        Publishes a single page OCR task to the appropriate OCR stream.
+        No MAXLEN trimming applied: avoids dropping unread tasks when queue exceeds 5000 pages.
+        """
+        target_stream = stream_name or self.settings.stream_tasks_ocr
         str_payload = {k: str(v) for k, v in payload.items()}
         msg_id = await self.redis.xadd(
-            name=self.settings.stream_tasks_ocr,
+            name=target_stream,
             fields=str_payload,
-            maxlen=self.settings.stream_maxlen,
-            approximate=self.settings.stream_approximate_trim,
         )
         return msg_id
 
-    async def add_ocr_page_tasks_pipelined(self, payloads: List[Dict[str, Any]]) -> List[str]:
+    async def add_ocr_page_tasks_pipelined(
+        self, payloads: List[Dict[str, Any]], stream_name: Optional[str] = None
+    ) -> List[str]:
         """
-        Pipelined insertion of multiple page tasks into stream:tasks:ocr.
-        Reduces N network round trips to 1 single pipeline round trip.
+        Pipelined insertion of multiple page tasks into the appropriate OCR stream.
+        No MAXLEN trimming applied: prevents dropping unread tasks under heavy load.
         """
         if not payloads:
             return []
 
+        target_stream = stream_name or self.settings.stream_tasks_ocr
         async with self.redis.pipeline(transaction=False) as pipe:
             for p in payloads:
                 str_payload = {k: str(v) for k, v in p.items()}
                 pipe.xadd(
-                    name=self.settings.stream_tasks_ocr,
+                    name=target_stream,
                     fields=str_payload,
-                    maxlen=self.settings.stream_maxlen,
-                    approximate=self.settings.stream_approximate_trim,
                 )
             results = await pipe.execute()
         return [str(r) for r in results]
@@ -206,22 +277,40 @@ class RedisStreamCoordinator:
                     results.append((msg_id, fields))
         return results
 
-    async def ack_task(self, stream_name: str, group_name: str, message_id: str) -> int:
-        """Acknowledges a task by removing it from the Consumer Group PEL."""
-        return await self.redis.xack(stream_name, group_name, message_id)
+    async def ack_task(
+        self, stream_name: str, group_name: str, message_id: str, delete_from_stream: bool = True
+    ) -> int:
+        """
+        Acknowledges a task by removing it from the Consumer Group PEL.
+        Optionally deletes the message from the stream to free memory safely without dropping unread tasks.
+        """
+        res = await self.redis.xack(stream_name, group_name, message_id)
+        if delete_from_stream:
+            try:
+                await self.redis.xdel(stream_name, message_id)
+            except Exception as e:
+                logger.debug("Failed to delete acknowledged message %s from stream %s: %s", message_id, stream_name, e)
+        return res
 
     async def complete_page_and_check_job(
         self,
         request_id: str,
+        page_idx: Optional[Union[int, str]] = None,
         result_type: str = "success",
         count: int = 1,
         staging_dir: str = "",
     ) -> Tuple[int, str, int, int, str]:
         """
-        Invokes atomic Lua script to record page completion and conditionally trigger postprocess.
+        Invokes atomic Lua script with idempotent page accounting to record page completion
+        and conditionally trigger downstream postprocess.
         """
+        if isinstance(page_idx, str) and page_idx in ("success", "failure"):
+            result_type = page_idx
+            page_idx = None
+
         return await self.lua_manager.execute_complete_page(
             request_id=request_id,
+            page_idx=page_idx,
             result_type=result_type,
             count=count,
             staging_dir=staging_dir,
@@ -296,13 +385,52 @@ class RedisStreamCoordinator:
                     # Mark page failed in Lua or handle job cleanup according to stream
                     req_id = fields.get("request_id")
                     staging_dir = fields.get("staged_output_dir") or fields.get("staging_dir") or ""
-                    if req_id and stream_name == self.settings.stream_tasks_ocr:
+                    if not staging_dir and req_id:
+                        try:
+                            job_st = await self.get_job_state(req_id)
+                            staging_dir = job_st.get("staging_dir", "")
+                        except Exception:
+                            staging_dir = ""
+
+                    ocr_streams = (
+                        self.settings.stream_tasks_ocr,
+                        self.settings.stream_tasks_ocr_high,
+                        self.settings.stream_tasks_ocr_bulk,
+                    )
+                    if req_id and stream_name in ocr_streams:
+                        page_num_val = fields.get("page_num", "1")
                         await self.complete_page_and_check_job(
                             request_id=req_id,
+                            page_idx=page_num_val,
                             result_type="failure",
                             count=1,
                             staging_dir=staging_dir,
                         )
+                        if staging_dir:
+                            try:
+                                from .disk_staging import save_json_atomic, _create_failed_page_placeholder
+                                p_int = int(page_num_val)
+                                ph_meta = _create_failed_page_placeholder(p_int)
+                                p_file = Path(staging_dir) / "temp_meta" / f"page_{p_int:04d}_result.json"
+                                p_file.parent.mkdir(parents=True, exist_ok=True)
+                                if not p_file.exists():
+                                    save_json_atomic(p_file, ph_meta)
+                                if self.settings.storage_mode == "minio":
+                                    try:
+                                        from .minio_storage import DualClientMinioManager
+                                        minio_mgr = DualClientMinioManager(self.settings)
+                                        await asyncio.to_thread(
+                                            minio_mgr.upload_file,
+                                            bucket_name=self.settings.minio_bucket_artifacts,
+                                            object_name=f"{req_id}/temp_meta/page_{p_int:04d}_result.json",
+                                            local_path=p_file,
+                                            content_type="application/json",
+                                        )
+                                        minio_mgr.close()
+                                    except Exception as m_ex:
+                                        logger.debug("Failed to sync placeholder to MinIO: %s", m_ex)
+                            except Exception as ex:
+                                logger.warning("Failed to create placeholder file: %s", ex)
                     elif req_id and stream_name == self.settings.stream_tasks_split:
                         err_msg = f"Split task exceeded max delivery attempts ({times_delivered})"
                         try:
@@ -378,7 +506,7 @@ class RedisStreamCoordinator:
                                 logger.warning("Failed to dispatch poison postprocess webhook: %s", w_err)
                         if staging_dir:
                             shutil.rmtree(staging_dir, ignore_errors=True)
-                    # Acknowledge to clear from PEL
+                    # Acknowledge to clear from PEL and stream
                     await self.ack_task(stream_name, group_name, msg_id)
                     poison_pills.append(msg_id)
                 else:
@@ -412,8 +540,145 @@ class RedisStreamCoordinator:
         )
 
     async def finalize_job_ttl(self, request_id: str) -> None:
-        """Reduces Job State TTL after postprocess completion."""
-        await self.redis.expire(f"job:{request_id}", self.settings.job_completed_ttl_seconds)
+        """Sets TTL on Job State Hash and auxiliary sets after postprocess completion."""
+        ttl = self.settings.job_completed_ttl_seconds
+        await self.redis.expire(f"job:{request_id}", ttl)
+        await self.redis.expire(f"job:{request_id}:done_pages", ttl)
+        await self.redis.expire(f"job:{request_id}:failed_pages", ttl)
+
+    async def scan_and_recover_stuck_jobs(
+        self, timeout_seconds: Optional[float] = None
+    ) -> List[str]:
+        """
+        Job Watchdog: Scans all IN_PROGRESS jobs in Redis.
+        If timeout_seconds is explicitly provided, maintains 100% backward compatibility
+        by checking idle_age > timeout_seconds.
+        If timeout_seconds is None (default):
+        - If job has progressed (completed + failed > 0): marks FAILED only if idle_age > job_stall_timeout_seconds (if > 0).
+        - If job has not progressed (completed + failed == 0): dynamic_wait_limit = max(effective_base, total_pages * per_page).
+          Marks FAILED only if idle_age > dynamic_wait_limit. (If both <= 0, bypasses).
+        Triggers error webhook, cleans staging directory, and sets TTL to release memory.
+        Returns list of recovered request_ids.
+        """
+        recovered: List[str] = []
+        now = time.time()
+        job_keys = await self.redis.keys("job:*")
+
+        for key in job_keys:
+            # Skip auxiliary set keys (:done_pages, :failed_pages)
+            if ":done_pages" in key or ":failed_pages" in key:
+                continue
+
+            req_id = key.split("job:", 1)[1] if "job:" in key else key
+            try:
+                job_state = await self.redis.hgetall(key)
+                if not job_state:
+                    continue
+
+                status = job_state.get("status", "")
+                if status != "IN_PROGRESS":
+                    continue
+
+                created_at_str = job_state.get("created_at")
+                if not created_at_str:
+                    continue
+
+                try:
+                    created_at = float(created_at_str)
+                except (ValueError, TypeError):
+                    continue
+
+                last_activity_str = job_state.get("last_activity_at")
+                try:
+                    last_activity_at = float(last_activity_str) if last_activity_str else created_at
+                except (ValueError, TypeError):
+                    last_activity_at = created_at
+
+                idle_age = now - last_activity_at
+                should_fail = False
+                err_msg = ""
+
+                if timeout_seconds is not None:
+                    # Backward compatibility mode for tests passing explicit timeout
+                    if idle_age > timeout_seconds:
+                        should_fail = True
+                        err_msg = f"Job Watchdog: execution timed out after {idle_age:.1f}s (max {timeout_seconds}s)"
+                else:
+                    completed_pages = int(job_state.get("completed_pages", "0") or "0")
+                    failed_pages = int(job_state.get("failed_pages", "0") or "0")
+                    total_pages = int(job_state.get("total_pages", "1") or "1")
+
+                    stall_limit = self.settings.job_stall_timeout_seconds
+                    base_timeout = self.settings.job_timeout_seconds
+                    per_page_timeout = self.settings.job_per_page_timeout_seconds
+
+                    if (completed_pages + failed_pages) > 0:
+                        # Job is progressing: check stall timeout
+                        if stall_limit > 0 and idle_age > stall_limit:
+                            should_fail = True
+                            err_msg = f"Job Watchdog: job stalled for {idle_age:.1f}s without activity (max stall limit {stall_limit:.1f}s)"
+                    else:
+                        # Job has not started any page: dynamic queue wait limit
+                        if base_timeout > 0 or stall_limit > 0:
+                            effective_base = base_timeout if base_timeout > 0 else stall_limit
+                            dynamic_wait_limit = max(effective_base, total_pages * per_page_timeout)
+                            if idle_age > dynamic_wait_limit:
+                                should_fail = True
+                                err_msg = f"Job Watchdog: queued job timed out after {idle_age:.1f}s without starting (max limit {dynamic_wait_limit:.1f}s)"
+
+                if should_fail:
+                    logger.warning("Job Watchdog triggering failure on stuck job %s: %s", req_id, err_msg)
+
+                    await self.redis.hset(
+                        key,
+                        mapping={
+                            "status": "FAILED",
+                            "error": err_msg,
+                            "finished_at": f"{now:.6f}",
+                        }
+                    )
+                    await self.finalize_job_ttl(req_id)
+
+                    # Dispatch failure webhook if callback_url configured
+                    cb_url = job_state.get("callback_url", "")
+                    sec = job_state.get("webhook_secret", "")
+                    doc_name = job_state.get("document_name", "document.pdf")
+                    tot_pages = int(job_state.get("total_pages", "1"))
+                    if cb_url:
+                        try:
+                            from .webhook_dispatcher import dispatch_webhook_callback
+                            from datetime import datetime, timezone
+                            err_payload = {
+                                "event": "ocr.document.completed",
+                                "request_id": req_id,
+                                "document_name": doc_name,
+                                "status": "FAILED",
+                                "error": err_msg,
+                                "summary": {
+                                    "total_pages": tot_pages,
+                                    "processed_pages": int(job_state.get("completed_pages", "0")),
+                                    "failed_pages": tot_pages,
+                                    "error_reason": err_msg,
+                                },
+                                "pages": [],
+                                "completed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                            }
+                            await dispatch_webhook_callback(cb_url, err_payload, sec)
+                        except Exception as w_err:
+                            logger.warning("Failed to dispatch watchdog failure webhook for %s: %s", req_id, w_err)
+
+                    # Clean staging directory if exists
+                    staging_dir = job_state.get("staging_dir", "")
+                    if staging_dir:
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+
+                    recovered.append(req_id)
+            except Exception as e:
+                logger.error("Error inspecting job key %s in watchdog: %s", key, e)
+
+        if recovered:
+            logger.info("Job Watchdog recovered %d timed-out jobs: %s", len(recovered), recovered)
+        return recovered
 
     async def purge_all_queues(self) -> Dict[str, Any]:
         """
@@ -422,6 +687,8 @@ class RedisStreamCoordinator:
         streams = [
             self.settings.stream_tasks_split,
             self.settings.stream_tasks_ocr,
+            self.settings.stream_tasks_ocr_high,
+            self.settings.stream_tasks_ocr_bulk,
             self.settings.stream_jobs_postprocess,
             self.settings.stream_tasks_dead_letter,
         ]

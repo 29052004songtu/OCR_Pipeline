@@ -81,7 +81,7 @@ generate_inventory_md.py
 *.png
 
 # ==============================================================================
-# Internal Test Suites, Test Scripts & Data Preparation
+# Internal Test Suites, Test Scripts, Data Preparation & Stage Experiments
 # ==============================================================================
 tests/
 build_l12_benchmark_dataset.py
@@ -92,6 +92,17 @@ test_*.py
 test_*.txt
 danh_sach*.txt
 output_*.txt
+temp_meta/
+pytest.ini
+eval_normalized_metrics.py
+build_prose_error_analysis.py
+run_layout_guided_xycut_benchmark.py
+run_stage*.py
+run_*.py
+!run_workers.py
+scripts
+scripts/
+*.jsonl
 
 # ==============================================================================
 # Datasets, Ground Truth, Documents & Research Reports

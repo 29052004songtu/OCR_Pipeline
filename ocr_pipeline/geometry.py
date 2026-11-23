@@ -38,21 +38,25 @@ def crop_and_fix_orientation(img_np, poly, angle_deg=0, pad=3) -> Image.Image:
 
     width_top = np.linalg.norm(tr - tl)
     width_bottom = np.linalg.norm(br - bl)
-    max_w = int(max(width_top, width_bottom)) + 2 * pad
-
     height_right = np.linalg.norm(tr - br)
     height_left = np.linalg.norm(tl - bl)
-    max_h = int(max(height_right, height_left)) + 2 * pad
+    box_h = max(height_right, height_left)
+
+    # Scale-invariant padding: bảo toàn viền đệm theo chiều cao dòng chữ trên ảnh phân giải cao
+    # Chỉ thích ứng tăng đệm khi pad > 0 (bảo toàn yêu cầu pad=0 nếu caller muốn crop sát viền tuyệt đối)
+    effective_pad = max(pad, int(round(box_h * 0.125))) if (pad > 0 and box_h > 26) else pad
+    max_w = int(max(width_top, width_bottom)) + 2 * effective_pad
+    max_h = int(box_h) + 2 * effective_pad
 
     if max_w <= 0 or max_h <= 0:
         return None
 
     # Mở rộng nhẹ điểm đích để có viền đệm tránh cắt cụt dấu tiếng Việt
     dst_pts = np.array([
-        [pad, pad],
-        [max_w - 1 - pad, pad],
-        [max_w - 1 - pad, max_h - 1 - pad],
-        [pad, max_h - 1 - pad]
+        [effective_pad, effective_pad],
+        [max_w - 1 - effective_pad, effective_pad],
+        [max_w - 1 - effective_pad, max_h - 1 - effective_pad],
+        [effective_pad, max_h - 1 - effective_pad]
     ], dtype="float32")
 
     M = cv2.getPerspectiveTransform(rect, dst_pts)
@@ -83,23 +87,78 @@ def draw_annotated_boxes(
     img_bgr: np.ndarray,
     polygons: Optional[List] = None,
     figures: Optional[List[Dict[str, Any]]] = None,
-    as_rgb: bool = True
+    as_rgb: bool = True,
+    layout_blocks: Optional[List[Dict[str, Any]]] = None,
 ) -> np.ndarray:
     """
-    Vẽ trực quan đồng thời cả Khung Văn bản OCR và Khung Hình ảnh/Biểu đồ DocLayout
-    với màu sắc và nhãn phân biệt rõ ràng:
+    Vẽ trực quan đồng thời cả Khung Văn bản OCR, Khung Hình ảnh/Biểu đồ DocLayout
+    và (tùy chọn) Khung Khối Bố Cục Văn Bản (PP-DocLayout-S 16 lớp) với màu sắc và nhãn phân biệt:
+    - Khung Khối Bố Cục Văn Bản (layout_blocks):
+      + Viền 2px màu xanh lam / tím / ngọc theo loại khối (doc_title, algorithm, table, text...).
+      + Nhãn badge góc trên phải: [layout:<label>] <score>.
     - Khung Hình ảnh / Biểu đồ DocLayout (Nhánh B):
       + Viền dày 3px, màu sắc nổi bật: Đỏ cam (image), Hồng tím (chart), Vàng hổ phách (header_image).
       + Nhãn badge hiển thị: [image / chart] kèm điểm tự tin (ví dụ: [image] 0.88).
     - Khung Văn bản OCR (Nhánh A):
       + Viền xanh lá 2px (BGR: 0, 230, 0).
-      + Huy hiệu số thứ tự đọc (1, 2, 3...) theo thuật toán Recursive XY-Cut.
+      + Huy hiệu số thứ tự đọc (1, 2, 3...) theo thuật toán Layout-Guided XY-Cut.
     """
     if img_bgr is None:
         raise ValueError("img_bgr không được là None")
 
     vis = img_bgr.copy()
     h_img, w_img = vis.shape[:2]
+
+    # 0. Vẽ Khung Khối Bố Cục Văn Bản (Layout Blocks - PP-DocLayout-S 16 lớp) nếu được yêu cầu
+    if layout_blocks:
+        layout_color_map = {
+            "doc_title": (235, 110, 20),       # Xanh dương đậm
+            "paragraph_title": (210, 140, 30), # Xanh dương sáng
+            "algorithm": (190, 175, 0),        # Xanh ngọc / Teal (Code block)
+            "table": (240, 110, 0),            # Xanh biển
+            "formula": (200, 60, 150),         # Tím
+            "text": (175, 125, 65),            # Xanh đá nhạt
+            "abstract": (160, 110, 50),
+            "footnote": (140, 140, 100),
+            "aside_text": (150, 130, 90),
+        }
+        for lb in layout_blocks:
+            lbl = str(lb.get("label", "text")).lower()
+            color = layout_color_map.get(lbl, (170, 120, 70))
+            score = float(lb.get("score") if lb.get("score") is not None else lb.get("confidence", 0.0))
+
+            box = lb.get("box") or lb.get("coordinate") or lb.get("bbox")
+            if not box or len(box) < 4:
+                continue
+
+            xmin = max(0, min(int(round(box[0])), w_img))
+            ymin = max(0, min(int(round(box[1])), h_img))
+            xmax = max(0, min(int(round(box[2])), w_img))
+            ymax = max(0, min(int(round(box[3])), h_img))
+
+            if xmax > xmin and ymax > ymin:
+                cv2.rectangle(vis, (xmin, ymin), (xmax, ymax), color=color, thickness=2)
+                label_text = f"[{lbl}] {score:.2f}"
+                font = cv2.FONT_HERSHEY_SIMPLEX
+                font_scale = 0.38
+                thickness = 1
+                (tw, th), _ = cv2.getTextSize(label_text, font, font_scale, thickness)
+                # Đặt badge ở góc trên phải của khối layout để không đè lên badge số thứ tự ở góc trên trái
+                lbl_xmax = xmax
+                lbl_xmin = max(0, xmax - tw - 6)
+                if ymin >= th + 6:
+                    lbl_ymin = ymin - th - 5
+                    lbl_ymax = ymin
+                    text_y = ymin - 3
+                else:
+                    lbl_ymin = ymin
+                    lbl_ymax = min(h_img, ymin + th + 5)
+                    text_y = ymin + th + 2
+                cv2.rectangle(vis, (lbl_xmin, lbl_ymin), (lbl_xmax, lbl_ymax), color, -1)
+                cv2.putText(
+                    vis, label_text, (lbl_xmin + 3, text_y),
+                    font, font_scale, (255, 255, 255), thickness, cv2.LINE_AA
+                )
 
     # 1. Vẽ Khung Hình ảnh / Biểu đồ (DocLayout Nhánh B) trước để làm nền
     if figures:
@@ -369,16 +428,22 @@ def recursive_yx_cut(boxes: np.ndarray, indices: List[int], res: List[int], min_
 
 
 def sort_reading_order(boxes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Sắp xếp các hộp (figures hoặc text) theo thứ tự đọc tự nhiên bằng Recursive YX-Cut."""
+    """Sắp xếp các hộp (figures hoặc text) theo thứ tự đọc tự nhiên bất biến tỷ lệ bằng Smart XY-Cut."""
     if len(boxes) <= 1:
         return boxes
-    raw_coords = []
-    for b in boxes:
+    from .filters import _smart_xy_cut
+    items = []
+    for idx, b in enumerate(boxes):
         c = b.get("coordinate") or b.get("box") or b.get("bbox")
-        raw_coords.append(c)
-    raw_bboxes = np.array(raw_coords, dtype=int)
-    sorted_indices: List[int] = []
-    recursive_yx_cut(raw_bboxes, list(range(len(boxes))), sorted_indices, min_gap=1)
-    return [boxes[idx] for idx in sorted_indices]
+        xmin, ymin, xmax, ymax = float(c[0]), float(c[1]), float(c[2]), float(c[3])
+        items.append({
+            "xmin": xmin, "ymin": ymin, "xmax": xmax, "ymax": ymax,
+            "w": xmax - xmin, "h": ymax - ymin,
+            "_orig_idx": idx,
+        })
+    heights = [it["h"] for it in items if it["h"] > 0]
+    h_med = max(float(np.median(heights)) if heights else 20.0, 1.0)
+    sorted_items = _smart_xy_cut(items, h_med)
+    return [boxes[it["_orig_idx"]] for it in sorted_items]
 
 

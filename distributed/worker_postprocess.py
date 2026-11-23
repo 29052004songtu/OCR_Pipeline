@@ -73,6 +73,41 @@ def create_zip_archive_safely(staging_dir: Path, zip_output_path: Path) -> Path:
         raise
 
 
+def _build_webhook_payload(
+    base_payload: Dict[str, Any],
+    summary_with_pages: Dict[str, Any],
+    formatted_pages: List[Dict[str, Any]],
+    max_payload_kb: int = 512,
+) -> Dict[str, Any]:
+    """
+    Constructs the webhook payload by de-duplicating 'pages' from 'summary',
+    and adaptively switching to 'slim' mode if serialized UTF-8 bytes exceed max_payload_kb * 1024.
+    Prevents HTTP 413 Request Entity Too Large on consumers with default 1MB limits.
+    """
+    summary_for_webhook = {k: v for k, v in summary_with_pages.items() if k != "pages"}
+    payload = dict(base_payload)
+    payload["summary"] = summary_for_webhook
+    payload["pages"] = formatted_pages
+    payload["payload_mode"] = "full"
+    payload["pages_in_telemetry_url"] = False
+
+    if max_payload_kb > 0:
+        raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if len(raw_bytes) > max_payload_kb * 1024:
+            payload["pages"] = []
+            payload["payload_mode"] = "slim"
+            payload["pages_in_telemetry_url"] = True
+            slim_len = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+            logger.info(
+                "Webhook payload size (%.1f KB) exceeded threshold (%d KB). "
+                "Switched to slim mode (%.1f KB) with pages_in_telemetry_url=True.",
+                len(raw_bytes) / 1024.0,
+                max_payload_kb,
+                slim_len / 1024.0,
+            )
+    return payload
+
+
 class PostprocessWorker:
     """
     Worker 3 Implementation: Postprocess Aggregator & Webhook Dispatcher.
@@ -217,7 +252,377 @@ class PostprocessWorker:
 
         logger.info("PostprocessWorker starting aggregation for req=%s (total_pages=%d)", request_id, total_pages)
 
+        zero_disk_raw = fields.get("zero_disk")
+        if zero_disk_raw is not None:
+            zero_disk = zero_disk_raw.lower() in ("true", "1", "yes")
+        elif fields.get("staging_dir"):
+            zero_disk = False
+        else:
+            zero_disk = (self.settings.storage_mode == "minio" and self.settings.zero_disk_mode)
+
+        if zero_disk:
+            try:
+                # 1. Fault-Tolerant Sequential Page Aggregation in RAM directly from MinIO
+                pages_meta: List[Dict[str, Any]] = []
+                missing_count = 0
+                for p_num in range(1, total_pages + 1):
+                    p_stem = f"page_{p_num:04d}"
+                    minio_obj = f"{request_id}/temp_meta/{p_stem}_result.json"
+                    try:
+                        raw_meta = await asyncio.to_thread(
+                            self.minio_manager.get_object_bytes,
+                            self.settings.minio_bucket_artifacts,
+                            minio_obj,
+                        )
+                        pages_meta.append(json.loads(raw_meta.decode("utf-8")))
+                    except Exception as meta_err:
+                        logger.warning("Missing page %d result in MinIO for %s: %s", p_num, request_id, meta_err)
+                        missing_count += 1
+                        pages_meta.append({
+                            "page_num": p_num,
+                            "page_id": p_stem,
+                            "status": "FAILED",
+                            "char_count": 0,
+                            "word_count": 0,
+                            "viet_char_ratio": 0.0,
+                            "inversion_detected": False,
+                            "inversion_corrected": False,
+                            "inversion_ratio": 0.0,
+                            "text": f"[LỖI NHẬN DẠNG TRANG {p_num}]",
+                            "text_blocks": [],
+                            "layout_blocks": [],
+                            "figures": [],
+                            "performance": {},
+                        })
+
+                effective_failed = max(initial_failed_pages, missing_count)
+                effective_processed = total_pages
+                final_status = "COMPLETED" if effective_failed == 0 else (
+                    "PARTIAL_SUCCESS" if (effective_processed - effective_failed) > 0 else "FAILED"
+                )
+
+                # 2. Assemble Combined Full Text in RAM
+                text_blocks_full = []
+                for p in pages_meta:
+                    p_num = p.get("page_num", 1)
+                    p_text = p.get("text", "")
+                    text_blocks_full.append(f"=== TRANG {p_num:02d} ===\n{p_text}\n")
+                full_text = "\n".join(text_blocks_full)
+
+                full_txt_key = f"{request_id}/04_extracted_text/{doc_stem}_full_text.txt"
+                await asyncio.to_thread(
+                    self.minio_manager.put_object_bytes,
+                    self.settings.minio_bucket_artifacts,
+                    full_txt_key,
+                    full_text.encode("utf-8"),
+                    "text/plain; charset=utf-8",
+                )
+
+                # 3. Calculate Telemetry & Summary
+                t_final_postprocess_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                now = time.time()
+                total_time_seconds = max(round(now - job_start_time, 3), 0.001)
+                avg_time_per_page = round(total_time_seconds / max(total_pages, 1), 3)
+                throughput_ppm = round((total_pages / total_time_seconds) * 60, 2)
+
+                total_boxes = sum(len(p.get("text_blocks") or []) for p in pages_meta)
+                total_figs = sum(len(p.get("figures") or []) for p in pages_meta)
+                total_chars = sum(p.get("char_count", 0) for p in pages_meta)
+                total_words = sum(p.get("word_count", 0) for p in pages_meta)
+
+                total_splitter_ms = round(sum(float((p.get("performance") or {}).get("t_splitter_ms", 0.0)) for p in pages_meta), 2)
+                total_layout_ms = round(sum(float((p.get("performance") or {}).get("t_layout_ms", 0.0)) for p in pages_meta), 2)
+                total_det_ms = round(sum(float((p.get("performance") or {}).get("t_det_ms", 0.0)) for p in pages_meta), 2)
+                total_rec_ms = round(sum(float((p.get("performance") or {}).get("t_rec_ms", 0.0)) for p in pages_meta), 2)
+                total_inf_ms = round(total_layout_ms + total_det_ms + total_rec_ms, 2)
+
+                summary = {
+                    "document_name": doc_stem,
+                    "total_pages": total_pages,
+                    "processed_pages": effective_processed,
+                    "failed_pages": effective_failed,
+                    "total_boxes": total_boxes,
+                    "total_text_boxes": total_boxes,
+                    "total_figures": total_figs,
+                    "total_figures_extracted": total_figs,
+                    "total_words": total_words,
+                    "total_characters": total_chars,
+                    "total_time_seconds": total_time_seconds,
+                    "avg_time_per_page_seconds": avg_time_per_page,
+                    "throughput_ppm": throughput_ppm,
+                    "stages_latency_summary_ms": {
+                        "total_splitter_ms": total_splitter_ms,
+                        "total_layout_ms": total_layout_ms,
+                        "total_det_ms": total_det_ms,
+                        "total_detection_ms": total_det_ms,
+                        "total_rec_ms": total_rec_ms,
+                        "total_recognition_ms": total_rec_ms,
+                        "total_inference_ms": total_inf_ms,
+                        "total_postprocess_ms": t_final_postprocess_ms,
+                    },
+                    "hardware_profile": detect_hardware_profile(),
+                }
+
+                # 4. Generate Presigned URLs
+                all_current_keys = await asyncio.to_thread(
+                    self.minio_manager.list_objects_with_prefix,
+                    self.settings.minio_bucket_artifacts,
+                    f"{request_id}/",
+                    True,
+                )
+                key_dict = {
+                    k[len(f"{request_id}/"):].lstrip("/"): k
+                    for k in all_current_keys
+                    if "temp_meta" not in k
+                }
+                # Ensure summary_telemetry.json and complete.zip are present in key_dict so presigned URLs are generated
+                key_dict["summary_telemetry.json"] = f"{request_id}/summary_telemetry.json"
+                if create_zip:
+                    key_dict[f"{doc_stem}_complete.zip"] = f"{request_id}/{doc_stem}_complete.zip"
+
+                presigned_urls = await asyncio.to_thread(
+                    self.minio_manager.generate_presigned_urls_dict,
+                    bucket_name=self.settings.minio_bucket_artifacts,
+                    object_keys=key_dict,
+                    expiry_hours=self.settings.presigned_expiry_hours,
+                )
+
+                formatted_pages: List[Dict[str, Any]] = []
+                for p in pages_meta:
+                    p_num = p.get("page_num", 1)
+                    p_id = p.get("page_id", f"page_{p_num:04d}")
+                    perf = p.get("performance") or {}
+                    p_figures: List[Dict[str, Any]] = []
+                    for fig in (p.get("figures") or []):
+                        f_name = fig.get("file_name", "")
+                        fig_rel = f"03_extracted_figures/{f_name}"
+                        p_figures.append({
+                            "figure_id": fig.get("figure_id"),
+                            "file_name": f_name,
+                            "label": fig.get("label"),
+                            "score": fig.get("score"),
+                            "box": fig.get("box"),
+                            "figure_image_url": presigned_urls.get(fig_rel, ""),
+                            "ocr_text_inside": fig.get("ocr_text_inside", []),
+                        })
+                    formatted_pages.append({
+                        "page_num": p_num,
+                        "page_id": p_id,
+                        "status": p.get("status", "COMPLETED"),
+                        "latency_ms": {
+                            "splitter_ms": perf.get("t_splitter_ms", 0.0),
+                            "t_splitter_ms": perf.get("t_splitter_ms", 0.0),
+                            "layout_ms": perf.get("t_layout_ms", 0.0),
+                            "t_layout_ms": perf.get("t_layout_ms", 0.0),
+                            "detection_ms": perf.get("t_det_ms", 0.0),
+                            "t_det_ms": perf.get("t_det_ms", 0.0),
+                            "recognition_ms": perf.get("t_rec_ms", 0.0),
+                            "t_rec_ms": perf.get("t_rec_ms", 0.0),
+                            "total_ms": perf.get("t_total_ms", 0.0),
+                            "t_total_ms": perf.get("t_total_ms", 0.0),
+                        },
+                        "num_text_boxes": len(p.get("text_blocks") or []),
+                        "num_figures_extracted": len(p.get("figures") or []),
+                        "char_count": p.get("char_count", 0),
+                        "word_count": p.get("word_count", 0),
+                        "viet_char_ratio": p.get("viet_char_ratio", 1.0),
+                        "inversion_detected": p.get("inversion_detected", False),
+                        "inversion_corrected": p.get("inversion_corrected", False),
+                        "inversion_ratio": p.get("inversion_ratio", 0.0),
+                        "text": p.get("text", ""),
+                        "images": {
+                            "original_page_url": presigned_urls.get(f"01_original_pages/{p_id}.png", ""),
+                            "annotated_page_url": presigned_urls.get(f"02_annotated_boxes/{p_id}.png", ""),
+                        },
+                        "figures": p_figures,
+                        "text_blocks": p.get("text_blocks") or [],
+                        "layout_blocks": p.get("layout_blocks") or [],
+                    })
+
+                summary["pages"] = formatted_pages
+                summary_json_bytes = json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8")
+                await asyncio.to_thread(
+                    self.minio_manager.put_object_bytes,
+                    self.settings.minio_bucket_artifacts,
+                    f"{request_id}/summary_telemetry.json",
+                    summary_json_bytes,
+                    "application/json",
+                )
+
+                # 5. In-Memory ZIP Archive via SpooledTemporaryFile with context manager
+                zip_obj_key = f"{request_id}/{doc_stem}_complete.zip"
+                if create_zip:
+                    import tempfile
+                    with tempfile.SpooledTemporaryFile(
+                        max_size=self.settings.spooled_pdf_threshold_mb * 1024 * 1024
+                    ) as spooled:
+                        all_artifacts = await asyncio.to_thread(
+                            self.minio_manager.list_objects_with_prefix,
+                            self.settings.minio_bucket_artifacts,
+                            f"{request_id}/",
+                            True,
+                        )
+                        with zipfile.ZipFile(spooled, "w", zipfile.ZIP_DEFLATED) as zf:
+                            for a_key in all_artifacts:
+                                if "temp_meta" in a_key or a_key.endswith(".zip") or a_key.endswith(".tmp"):
+                                    continue
+                                data = await asyncio.to_thread(
+                                    self.minio_manager.get_object_bytes,
+                                    self.settings.minio_bucket_artifacts,
+                                    a_key,
+                                )
+                                rel_name = a_key[len(f"{request_id}/"):].lstrip("/")
+                                zf.writestr(rel_name, data)
+                            if "summary_telemetry.json" not in zf.namelist():
+                                zf.writestr("summary_telemetry.json", summary_json_bytes)
+                        spooled.seek(0)
+                        await asyncio.to_thread(
+                            self.minio_manager.put_object_bytes,
+                            self.settings.minio_bucket_artifacts,
+                            zip_obj_key,
+                            spooled,
+                            "application/zip",
+                        )
+
+                completed_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                base_payload = {
+                    "event": "ocr.document.completed",
+                    "request_id": request_id,
+                    "document_name": doc_stem,
+                    "status": final_status,
+                    "completed_at": completed_iso,
+                    "total_pages": total_pages,
+                    "processed_pages": effective_processed,
+                    "failed_pages": effective_failed,
+                    "artifacts": {
+                        "full_text_url": presigned_urls.get(f"04_extracted_text/{doc_stem}_full_text.txt", ""),
+                        "complete_zip_url": presigned_urls.get(f"{doc_stem}_complete.zip", "") if create_zip else "",
+                        "telemetry_json_url": presigned_urls.get("summary_telemetry.json", ""),
+                    },
+                }
+                final_payload = _build_webhook_payload(
+                    base_payload=base_payload,
+                    summary_with_pages=summary,
+                    formatted_pages=formatted_pages,
+                    max_payload_kb=self.settings.webhook_max_payload_kb,
+                )
+
+                full_txt_url = final_payload["artifacts"]["full_text_url"]
+                complete_zip_url = final_payload["artifacts"]["complete_zip_url"]
+                telemetry_json_url = final_payload["artifacts"]["telemetry_json_url"]
+                summary_for_redis = {k: v for k, v in summary.items() if k != "pages"}
+
+                try:
+                    await self.coordinator.redis.hset(
+                        f"job:{request_id}",
+                        mapping={
+                            "postprocess_status": "COMPLETED",
+                            "status": final_status,
+                            "artifacts_ready": "true",
+                            "full_text_url": full_txt_url,
+                            "complete_zip_url": complete_zip_url,
+                            "telemetry_json_url": telemetry_json_url,
+                            "summary_telemetry": json.dumps(summary_for_redis),
+                        }
+                    )
+                except Exception as hset_err:
+                    logger.warning("Failed to update postprocess metadata in Redis for %s: %s", request_id, hset_err)
+
+                if callback_url:
+                    http_client = self._get_http_client(secret=webhook_secret)
+                    await dispatch_webhook_callback(
+                        callback_url=callback_url,
+                        payload=final_payload,
+                        secret=webhook_secret,
+                        client=http_client,
+                    )
+
+                if staging_path.exists():
+                    await asyncio.to_thread(self.staging_manager.cleanup_staging_dir, request_id)
+
+                await self.coordinator.finalize_job_ttl(request_id)
+                await self.coordinator.ack_task(
+                    self.settings.stream_jobs_postprocess,
+                    self.settings.group_postprocess,
+                    message_id,
+                )
+                logger.info("Worker 3 zero-disk postprocessing completed for %s in %.2fms", request_id, (time.perf_counter() - t0) * 1000.0)
+                return final_payload
+            except Exception as e:
+                logger.error("Zero-disk postprocessing failure on %s: %s", request_id, e, exc_info=True)
+                if request_id:
+                    try:
+                        await self.coordinator.redis.hset(
+                            f"job:{request_id}",
+                            mapping={"postprocess_status": "FAILED", "error": str(e)}
+                        )
+                    except Exception:
+                        pass
+                if callback_url:
+                    try:
+                        err_payload = {
+                            "event": "ocr.document.completed",
+                            "request_id": request_id,
+                            "document_name": document_name,
+                            "status": "FAILED",
+                            "error": str(e),
+                            "summary": {
+                                "document_name": doc_stem,
+                                "total_pages": total_pages,
+                                "processed_pages": 0,
+                                "failed_pages": total_pages,
+                                "error_reason": str(e),
+                            },
+                            "pages": [],
+                            "completed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                        }
+                        pooled_client = self._get_http_client(webhook_secret)
+                        await dispatch_webhook_callback(callback_url, err_payload, webhook_secret, client=pooled_client)
+                    except Exception as wb_err:
+                        logger.warning("Failed to dispatch postprocess error webhook: %s", wb_err)
+                await self.coordinator.send_to_dead_letter(
+                    original_stream=self.settings.stream_jobs_postprocess,
+                    message_id=message_id,
+                    error_reason=f"Zero-disk aggregation error: {str(e)}",
+                    payload=fields,
+                )
+                await self.coordinator.ack_task(
+                    self.settings.stream_jobs_postprocess,
+                    self.settings.group_postprocess,
+                    message_id,
+                )
+                return None
+
         try:
+            # Multi-node shared storage: pull all artifacts for request from MinIO if in minio storage mode
+            if self.settings.storage_mode == "minio":
+                try:
+                    await asyncio.to_thread(
+                        self.minio_manager.download_directory,
+                        bucket_name=self.settings.minio_bucket_artifacts,
+                        prefix=f"{request_id}/",
+                        local_dir=staging_path,
+                    )
+                except Exception as dl_err:
+                    logger.debug("Notice downloading remote staging directory for %s: %s", request_id, dl_err)
+
+            # Fallback check for missing page result files from MinIO if needed
+            meta_dir = staging_path / "temp_meta"
+            for p_num in range(1, total_pages + 1):
+                p_file = meta_dir / f"page_{p_num:04d}_result.json"
+                if not p_file.exists():
+                    minio_obj = f"{request_id}/temp_meta/page_{p_num:04d}_result.json"
+                    try:
+                        p_file.parent.mkdir(parents=True, exist_ok=True)
+                        await asyncio.to_thread(
+                            self.minio_manager.download_file,
+                            bucket_name=self.settings.minio_bucket_artifacts,
+                            object_name=minio_obj,
+                            local_path=p_file,
+                        )
+                    except Exception:
+                        pass
+
             # 1. Fault-Tolerant Sequential Page Aggregation in thread pool
             pages_meta, missing_count = await asyncio.to_thread(
                 aggregate_job_pages, staging_path, total_pages
@@ -366,6 +771,7 @@ class PostprocessWorker:
                     "viet_char_ratio": p.get("viet_char_ratio", 1.0),
                     "inversion_detected": p.get("inversion_detected", False),
                     "inversion_corrected": p.get("inversion_corrected", False),
+                    "inversion_ratio": p.get("inversion_ratio", 0.0),
                     "text": p.get("text", ""),
                     "images": {
                         "original_page_url": presigned_urls.get(f"01_original_pages/{p_id}.png", ""),
@@ -373,6 +779,7 @@ class PostprocessWorker:
                     },
                     "figures": p_figures,
                     "text_blocks": p.get("text_blocks") or [],
+                    "layout_blocks": p.get("layout_blocks") or [],
                 })
 
             completed_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -395,20 +802,28 @@ class PostprocessWorker:
                 content_type="application/json",
             )
 
-            final_payload = {
+            base_payload = {
                 "event": "ocr.document.completed",
                 "request_id": request_id,
                 "document_name": document_name,
                 "status": final_status,
-                "summary": summary,
+                "completed_at": completed_iso,
+                "total_pages": total_pages,
+                "processed_pages": effective_processed,
+                "failed_pages": effective_failed,
                 "artifacts": {
                     "full_text_url": presigned_urls.get(f"04_extracted_text/{doc_stem}_full_text.txt", ""),
                     "complete_zip_url": presigned_urls.get(zip_rel_path, "") if create_zip else None,
                     "telemetry_json_url": presigned_urls.get("summary_telemetry.json", ""),
                 },
-                "pages": formatted_pages,
-                "completed_at": completed_iso,
             }
+            final_payload = _build_webhook_payload(
+                base_payload=base_payload,
+                summary_with_pages=summary,
+                formatted_pages=formatted_pages,
+                max_payload_kb=self.settings.webhook_max_payload_kb,
+            )
+            summary_for_redis = {k: v for k, v in summary.items() if k != "pages"}
 
             # 8. Clean up local staging directory in thread pool FIRST
             cleaned = await asyncio.to_thread(self.staging_manager.cleanup_staging_dir, request_id)
@@ -442,7 +857,7 @@ class PostprocessWorker:
                         "full_text_url": presigned_urls.get(f"04_extracted_text/{doc_stem}_full_text.txt", ""),
                         "complete_zip_url": presigned_urls.get(zip_rel_path, "") if create_zip else "",
                         "telemetry_json_url": presigned_urls.get("summary_telemetry.json", ""),
-                        "summary_telemetry": json.dumps(summary),
+                        "summary_telemetry": json.dumps(summary_for_redis),
                     }
                 )
             except Exception as hset_err:

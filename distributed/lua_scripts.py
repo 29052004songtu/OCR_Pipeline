@@ -4,16 +4,19 @@ Eliminates race conditions and avoids distributed locking when checking job comp
 """
 
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 import redis.asyncio as aioredis
 
 
 COMPLETE_PAGE_AND_CHECK_JOB_LUA = """
 -- ============================================================================
--- SCRIPT: complete_page_and_check_job.lua
+-- SCRIPT: complete_page_and_check_job.lua (Idempotent Page Accounting)
 -- KEYS[1]: Job State Hash Key (e.g., "job:req_123")
 -- KEYS[2]: Downstream Stream Key (e.g., "stream:jobs:postprocess")
--- ARGV[1]: Number of pages to increment (usually "1")
+-- KEYS[3]: Set Key for Completed Pages (e.g., "job:req_123:done_pages")
+-- KEYS[4]: Set Key for Failed Pages (e.g., "job:req_123:failed_pages")
+-- ARGV[1]: Page Identifier / Index (e.g., "1", "page_0001")
 -- ARGV[2]: Request ID ("req_123")
 -- ARGV[3]: Result type ("success" or "failure")
 -- ARGV[4]: Staging path on disk
@@ -25,9 +28,31 @@ if redis.call('EXISTS', KEYS[1]) == 0 then
     return {-1, "JOB_NOT_FOUND", 0, 0, ""}
 end
 
--- 2. Increment corresponding counter
-local field_to_incr = (ARGV[3] == "failure") and "failed_pages" or "completed_pages"
-local current_count = redis.call('HINCRBY', KEYS[1], field_to_incr, tonumber(ARGV[1]))
+local done_set = KEYS[3] or (KEYS[1] .. ":done_pages")
+local fail_set = KEYS[4] or (KEYS[1] .. ":failed_pages")
+
+-- 2. Idempotent Page Accounting: ONLY increment counter if page has not been recorded in either set
+local is_failure = (ARGV[3] == "failure")
+local target_set = is_failure and fail_set or done_set
+local field_to_incr = is_failure and "failed_pages" or "completed_pages"
+
+local in_done = redis.call('SISMEMBER', done_set, tostring(ARGV[1]))
+local in_fail = redis.call('SISMEMBER', fail_set, tostring(ARGV[1]))
+
+if in_done == 0 and in_fail == 0 then
+    local is_new = redis.call('SADD', target_set, tostring(ARGV[1]))
+    if is_new == 1 then
+        redis.call('HINCRBY', KEYS[1], field_to_incr, 1)
+        redis.call('HSET', KEYS[1], 'last_activity_at', ARGV[5])
+    end
+end
+
+-- Synchronize EXPIRE TTL on auxiliary sets with parent job hash
+local job_ttl = redis.call('TTL', KEYS[1])
+if job_ttl > 0 then
+    redis.call('EXPIRE', done_set, job_ttl)
+    redis.call('EXPIRE', fail_set, job_ttl)
+end
 
 -- 3. Retrieve metadata
 local job_meta = redis.call('HMGET', KEYS[1], 
@@ -53,7 +78,7 @@ if processed_total >= total_pages and current_status == "IN_PROGRESS" then
     
     redis.call('HSET', KEYS[1], 'status', final_status, 'finished_at', ARGV[5])
     
-    local stream_id = redis.call('XADD', KEYS[2], 'MAXLEN', '~', 5000, '*',
+    local stream_id = redis.call('XADD', KEYS[2], '*',
         'request_id', ARGV[2],
         'document_name', document_name,
         'total_pages', tostring(total_pages),
@@ -93,6 +118,7 @@ class LuaScriptManager:
     async def execute_complete_page(
         self,
         request_id: str,
+        page_idx: Optional[Union[int, str]] = None,
         result_type: str = "success",
         count: int = 1,
         staging_dir: str = "",
@@ -100,7 +126,7 @@ class LuaScriptManager:
         timestamp: Optional[float] = None,
     ) -> Tuple[int, str, int, int, str]:
         """
-        Executes atomic page completion Lua script.
+        Executes atomic page completion Lua script with idempotent accounting.
 
         Returns:
             Tuple of (code, status, processed_count, total_count, stream_id)
@@ -115,10 +141,26 @@ class LuaScriptManager:
         if timestamp is None:
             timestamp = time.time()
 
+        # Backward compatibility: if caller passed result_type in page_idx position
+        if isinstance(page_idx, str) and page_idx in ("success", "failure"):
+            result_type = page_idx
+            page_idx = None
+
+        if page_idx is None:
+            # Generate unique token for anonymous or unindexed calls
+            page_idx_str = f"anon_{time.time_ns()}_{uuid.uuid4().hex[:6]}"
+        else:
+            page_idx_str = str(page_idx)
+
         job_key = f"job:{request_id}"
-        keys = [job_key, downstream_stream]
+        keys = [
+            job_key,
+            downstream_stream,
+            f"{job_key}:done_pages",
+            f"{job_key}:failed_pages",
+        ]
         args = [
-            str(count),
+            page_idx_str,
             request_id,
             result_type,
             staging_dir,

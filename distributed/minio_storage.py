@@ -4,10 +4,14 @@ Implements the Dual-Client Pattern (fast internal I/O + offline SigV4 Presigned 
 and directory synchronization.
 """
 
+import io
 import os
+import shutil
+import tempfile
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from concurrent.futures import ThreadPoolExecutor
 import logging
 
@@ -47,6 +51,14 @@ class DualClientMinioManager:
         )
 
         self._executor: Optional[ThreadPoolExecutor] = None
+
+    @property
+    def client(self) -> Minio:
+        return self.internal_client
+
+    @client.setter
+    def client(self, value: Minio) -> None:
+        self.internal_client = value
 
     def _get_executor(self) -> ThreadPoolExecutor:
         if self._executor is None:
@@ -152,6 +164,197 @@ class DualClientMinioManager:
         )
         return object_name
 
+    def stat_object_size(self, bucket_name: str, object_name: str) -> int:
+        """Retrieves size of object in bytes via HTTP HEAD without downloading payload."""
+        stat = self.internal_client.stat_object(bucket_name, object_name)
+        return int(getattr(stat, "size", 0))
+
+    def object_exists(self, bucket_name: str, object_name: str) -> bool:
+        """Checks if an object exists in the specified bucket via stat_object."""
+        try:
+            self.internal_client.stat_object(bucket_name, object_name)
+            return True
+        except (S3Error, Exception):
+            return False
+
+    def list_objects_with_prefix(
+        self, bucket_name: str, prefix: str, recursive: bool = True
+    ) -> List[str]:
+        """Lists all object keys matching the prefix."""
+        clean_prefix = prefix.strip("/")
+        objects = self.internal_client.list_objects(
+            bucket_name, prefix=clean_prefix, recursive=recursive
+        )
+        return [obj.object_name for obj in objects]
+
+    def get_object_bytes(
+        self,
+        bucket_name: str,
+        object_name: str,
+        max_size_bytes: Optional[int] = None
+    ) -> bytes:
+        """
+        Downloads an object directly into memory with OOM guardrail and guaranteed socket release.
+        """
+        effective_max = max_size_bytes if max_size_bytes is not None else (
+            self.settings.max_input_file_mb * 1024 * 1024 if self.settings.max_input_file_mb > 0 else 0
+        )
+        size = self.stat_object_size(bucket_name, object_name)
+        if effective_max > 0 and size > effective_max:
+            raise ValueError(
+                f"Object '{object_name}' size ({size} bytes) exceeds limit ({effective_max} bytes). "
+                f"Aborting download to prevent OOM."
+            )
+
+        response = self.internal_client.get_object(bucket_name, object_name)
+        try:
+            return response.read()
+        finally:
+            response.close()
+            response.release_conn()
+
+    def acquire_adaptive_object(
+        self,
+        bucket_name: str,
+        object_name: str,
+        max_size_bytes: Optional[int] = None,
+        chunk_size: int = 1024 * 1024,
+    ) -> Tuple[Any, int, str]:
+        """
+        Downloads an object adaptively into an in-memory or spooled buffer,
+        immediately closing and releasing the underlying HTTP connection socket.
+
+        Returns:
+            Tuple[Any, int, str]: (buf, size, mode) where mode is 'memory' or 'spooled'.
+            Caller is responsible for closing buf when finished.
+        """
+        effective_max = max_size_bytes if max_size_bytes is not None else (
+            self.settings.max_input_file_mb * 1024 * 1024 if self.settings.max_input_file_mb > 0 else 0
+        )
+        size = self.stat_object_size(bucket_name, object_name)
+        if effective_max > 0 and size > effective_max:
+            raise ValueError(
+                f"Object '{object_name}' size ({size} bytes) exceeds limit ({effective_max} bytes). "
+                f"Aborting download to prevent OOM."
+            )
+
+        import psutil
+        avail_ram = psutil.virtual_memory().available
+        ram_budget = min(
+            self.settings.spooled_pdf_threshold_mb * 1024 * 1024,
+            max(8 * 1024 * 1024, int(avail_ram * self.settings.ram_stream_budget_ratio))
+        )
+
+        response = self.internal_client.get_object(bucket_name, object_name)
+        buf = None
+        success = False
+        try:
+            if size <= ram_budget:
+                buf = io.BytesIO(response.read())
+                mode = "memory"
+            else:
+                free_disk = shutil.disk_usage(tempfile.gettempdir()).free
+                required_disk = size * 2 + 256 * 1024 * 1024
+                if free_disk < required_disk:
+                    raise OSError(
+                        f"Insufficient disk space in {tempfile.gettempdir()} to spool {size} bytes "
+                        f"(available {free_disk} bytes, required {required_disk} bytes)"
+                    )
+                buf = tempfile.SpooledTemporaryFile(max_size=ram_budget)
+                if hasattr(response, "stream"):
+                    for chunk in response.stream(chunk_size):
+                        buf.write(chunk)
+                else:
+                    while True:
+                        chunk = response.read(chunk_size)
+                        if not chunk:
+                            break
+                        buf.write(chunk)
+                buf.seek(0)
+                mode = "spooled"
+            success = True
+            return (buf, size, mode)
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+            try:
+                response.release_conn()
+            except Exception:
+                pass
+            if not success and buf is not None:
+                try:
+                    buf.close()
+                except Exception:
+                    pass
+
+    @contextmanager
+    def open_object_adaptive(
+        self,
+        bucket_name: str,
+        object_name: str,
+        max_size_bytes: Optional[int] = None,
+        chunk_size: int = 1024 * 1024,
+    ):
+        """
+        Adaptive streaming context manager:
+        1. Calls acquire_adaptive_object to stream into RAM or SpooledTemporaryFile
+           and immediately release the HTTP socket.
+        2. Yields (buf, size, mode).
+        3. Automatically closes buf in finally.
+        """
+        buf, size, mode = self.acquire_adaptive_object(
+            bucket_name=bucket_name,
+            object_name=object_name,
+            max_size_bytes=max_size_bytes,
+            chunk_size=chunk_size,
+        )
+        try:
+            yield (buf, size, mode)
+        finally:
+            if buf is not None:
+                try:
+                    buf.close()
+                except Exception:
+                    pass
+
+    def put_object_bytes(
+        self,
+        bucket_name: str,
+        object_name: str,
+        data: Union[bytes, Any],
+        content_type: Optional[str] = None
+    ) -> str:
+        """
+        Uploads in-memory data (bytes or BytesIO) directly to MinIO.
+        """
+        import io
+        if isinstance(data, bytes):
+            bio = io.BytesIO(data)
+            length = len(data)
+        elif hasattr(data, "read") and hasattr(data, "seek"):
+            bio = data
+            bio.seek(0, io.SEEK_END)
+            length = bio.tell()
+            bio.seek(0)
+        else:
+            raw = bytes(data)
+            bio = io.BytesIO(raw)
+            length = len(raw)
+
+        if content_type is None:
+            content_type = self._guess_content_type(Path(object_name))
+
+        self.internal_client.put_object(
+            bucket_name=bucket_name,
+            object_name=object_name,
+            data=bio,
+            length=length,
+            content_type=content_type,
+        )
+        return object_name
+
     def get_bytes(
         self,
         bucket_name: str,
@@ -160,12 +363,7 @@ class DualClientMinioManager:
         """
         Downloads an object directly into memory bytes.
         """
-        response = self.internal_client.get_object(bucket_name, object_name)
-        try:
-            return response.read()
-        finally:
-            response.close()
-            response.release_conn()
+        return self.get_object_bytes(bucket_name, object_name)
 
     def download_directory(
         self,
@@ -349,3 +547,7 @@ class DualClientMinioManager:
         elif suffix == ".zip":
             return "application/zip"
         return "application/octet-stream"
+
+
+# Backward-compatible alias for Stage 3.2
+MinioStorageManager = DualClientMinioManager

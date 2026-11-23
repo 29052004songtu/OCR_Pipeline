@@ -104,7 +104,8 @@ def print_banner(settings, ocr_workers_count: int):
   \033[1;92m📦 Worker 3:\033[0m Postprocess & Upload    (Aggregation, Zip Archive & MinIO SigV4 URLs)
   --------------------------------------------------------------------------------
   📡 \033[1mRedis Stream Coordinator\033[0m : {settings.redis_host}:{settings.redis_port} (DB {settings.redis_db})
-  🪣 \033[1mMinIO Object Storage\033[0m     : {settings.minio_internal_endpoint}
+  ⚡ \033[1mFair Queuing Streams\033[0m     : high / normal / bulk (Short <= {settings.short_document_page_threshold}p -> high)
+  🪣 \033[1mMinIO Object Storage\033[0m     : {settings.minio_internal_endpoint} (Storage Mode: {settings.storage_mode})
      • Inbound Bucket          : \033[36m{settings.minio_bucket_inbound}\033[0m
      • Artifacts Bucket        : \033[32m{settings.minio_bucket_artifacts}\033[0m
   📁 \033[1mDisk Staging Directory\033[0m   : {settings.staging_dir}

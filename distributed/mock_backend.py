@@ -54,6 +54,8 @@ class MockBackend:
         self.app = web.Application(client_max_size=64 * 1024 * 1024)
         self.app.router.add_post("/api/v1/ocr-webhook", self._handle_webhook)
         self.app.router.add_get("/health", self._handle_health)
+        self.app.router.add_get("/jobs/{id}", self._handle_get_job)
+        self.app.router.add_get("/api/v1/jobs/{id}", self._handle_get_job)
 
         self.runner: Optional[web.AppRunner] = None
         self.site: Optional[web.TCPSite] = None
@@ -89,6 +91,50 @@ class MockBackend:
 
     async def _handle_health(self, request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "time": time.time()})
+
+    async def _handle_get_job(self, request: web.Request) -> web.Response:
+        """Handles GET /jobs/{id} status inquiry."""
+        req_id = request.match_info.get("id")
+        if not req_id:
+            return web.json_response({"error": "Missing job id"}, status=400)
+
+        job_state = await self.coordinator.get_job_state(req_id)
+        if not job_state:
+            return web.json_response({"error": "Job not found", "request_id": req_id}, status=404)
+
+        total_pages = int(job_state.get("total_pages", "0"))
+        completed_pages = int(job_state.get("completed_pages", "0"))
+        failed_pages = int(job_state.get("failed_pages", "0"))
+        status = job_state.get("status", "IN_PROGRESS")
+        postprocess_status = job_state.get("postprocess_status", "")
+
+        summary = None
+        if "summary_telemetry" in job_state:
+            try:
+                summary = json.loads(job_state["summary_telemetry"])
+            except Exception:
+                pass
+
+        resp_payload = {
+            "request_id": req_id,
+            "document_name": job_state.get("document_name", ""),
+            "status": status,
+            "postprocess_status": postprocess_status,
+            "total_pages": total_pages,
+            "completed_pages": completed_pages,
+            "failed_pages": failed_pages,
+            "artifacts_ready": job_state.get("artifacts_ready") == "true",
+            "created_at": job_state.get("created_at"),
+            "finished_at": job_state.get("finished_at"),
+            "error": job_state.get("error"),
+            "urls": {
+                "full_text_url": job_state.get("full_text_url", ""),
+                "complete_zip_url": job_state.get("complete_zip_url", ""),
+                "telemetry_json_url": job_state.get("telemetry_json_url", ""),
+            },
+            "summary": summary,
+        }
+        return web.json_response(resp_payload, status=200)
 
     async def _handle_webhook(self, request: web.Request) -> web.Response:
         """Handles incoming webhook POST request from Worker 3."""

@@ -32,6 +32,47 @@ from .webhook_dispatcher import dispatch_webhook_callback
 logger = logging.getLogger(__name__)
 
 
+def resolve_inbound_object_key(
+    storage_manager: Any,
+    bucket: str,
+    fields: Dict[str, Any],
+    inbound_prefix: str = "inbound",
+) -> str:
+    """
+    Resolves MinIO S3 object key from task fields using 5-tier fallback contract:
+    1. Explicit minio_object_path
+    2. Direct file_id if exists in bucket
+    3. inbound_prefix / file_id if exists
+    4. file_id prefix match in bucket (e.g. file_id without extension)
+    5. Fallback uploads/{document_name}
+    """
+    minio_path = (fields.get("minio_object_path") or "").strip()
+    if minio_path:
+        return minio_path
+
+    file_id = (fields.get("file_id") or "").strip()
+    clean_prefix = inbound_prefix.strip("/")
+
+    if file_id:
+        if hasattr(storage_manager, "object_exists") and storage_manager.object_exists(bucket, file_id):
+            return file_id
+
+        prefixed_key = f"{clean_prefix}/{file_id}" if clean_prefix else file_id
+        if hasattr(storage_manager, "object_exists") and storage_manager.object_exists(bucket, prefixed_key):
+            return prefixed_key
+
+        if hasattr(storage_manager, "list_objects_with_prefix"):
+            search_prefix = f"{clean_prefix}/{file_id}" if clean_prefix else file_id
+            matched = storage_manager.list_objects_with_prefix(bucket, search_prefix)
+            if matched:
+                return matched[0]
+
+        return prefixed_key
+
+    doc_name = fields.get("document_name", "document.pdf")
+    return f"uploads/{doc_name}"
+
+
 def _render_and_save_pdf_page(page: Any, render_scale: float, page_path: Path) -> None:
     bitmap = page.render(scale=render_scale)
     img_bgr = bitmap.to_numpy()
@@ -107,6 +148,22 @@ def parse_page_spec(
         return sorted(list(selected)) if selected else list(range(1, total_pages + 1))
 
     return list(range(1, total_pages + 1))
+
+
+def _render_page_to_png_bytes(pdf_page: Any, render_scale: float) -> Tuple[bytes, float]:
+    """Renders a PDF page to PNG bytes in a worker thread to keep the asyncio event loop responsive."""
+    t0 = time.perf_counter()
+    bitmap = pdf_page.render(scale=render_scale)
+    img_bgr = bitmap.to_numpy()
+    bitmap.close()
+    render_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    ok, png_buf = cv2.imencode(".png", img_bgr)
+    del img_bgr
+    if not ok:
+        raise ValueError("cv2.imencode failed on rendered PDF page")
+    png_bytes = png_buf.tobytes()
+    del png_buf
+    return png_bytes, render_ms
 
 
 class SplitterWorker:
@@ -198,6 +255,65 @@ class SplitterWorker:
             except Exception as e:
                 logger.debug("Splitter autoclaim probe notice: %s", e)
 
+    async def _handle_split_failure(
+        self,
+        request_id: Optional[str],
+        document_name: str,
+        callback_url: str,
+        webhook_secret: str,
+        error_msg: str,
+        message_id: str,
+        fields: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Handles cleanup, failure state recording, error webhook dispatch, and DLQ routing."""
+        if request_id:
+            try:
+                await asyncio.to_thread(self.staging_manager.cleanup_staging_dir, request_id)
+            except Exception:
+                pass
+            try:
+                await self.coordinator.redis.hset(
+                    f"job:{request_id}",
+                    mapping={"status": "FAILED", "error": error_msg, "finished_at": f"{time.time():.6f}"}
+                )
+                await self.coordinator.finalize_job_ttl(request_id)
+            except Exception:
+                pass
+
+        if callback_url:
+            try:
+                err_payload = {
+                    "event": "ocr.document.completed",
+                    "request_id": request_id,
+                    "document_name": document_name,
+                    "status": "FAILED",
+                    "error": error_msg,
+                    "summary": {
+                        "total_pages": 0,
+                        "processed_pages": 0,
+                        "failed_pages": 0,
+                        "error_reason": error_msg,
+                    },
+                    "pages": [],
+                    "completed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                }
+                pooled_client = self._get_http_client(webhook_secret)
+                await dispatch_webhook_callback(callback_url, err_payload, webhook_secret, client=pooled_client)
+            except Exception as wb_err:
+                logger.warning("Failed to dispatch error webhook: %s", wb_err)
+
+        await self.coordinator.send_to_dead_letter(
+            original_stream=self.settings.stream_tasks_split,
+            message_id=message_id,
+            error_reason=error_msg,
+            payload=fields or {},
+        )
+        await self.coordinator.ack_task(
+            self.settings.stream_tasks_split,
+            self.settings.group_splitter,
+            message_id,
+        )
+
     async def process_task(self, message_id: str, fields: Dict[str, str]) -> bool:
         """
         Executes document ingestion and page-splitting for a single request.
@@ -223,13 +339,198 @@ class SplitterWorker:
         pages_spec = fields.get("pages_spec", "all")
         save_figures = fields.get("save_figures", "true").lower() == "true"
         create_zip = fields.get("create_zip", "true").lower() == "true"
+        include_figure_text = fields.get("include_figure_text")
+        enable_hybrid_routing = fields.get("enable_hybrid_routing")
+        save_visualizations = fields.get("save_visualizations")
 
         try:
             render_scale = float(fields.get("render_scale", 1.5))
         except (ValueError, TypeError):
             render_scale = 1.5
 
-        # 1. Initialize staging directory for request
+        zero_disk_raw = fields.get("zero_disk")
+        if zero_disk_raw is not None:
+            zero_disk = zero_disk_raw.lower() in ("true", "1", "yes")
+        else:
+            zero_disk = (source_type == "minio" and self.settings.zero_disk_mode)
+
+        if zero_disk:
+            try:
+                # 2. Acquire input document asynchronously (adaptive in-memory / chunked spooling)
+                if source_type == "minio":
+                    resolved_key = resolve_inbound_object_key(
+                        self.minio_manager, minio_bucket, fields, self.settings.minio_inbound_prefix
+                    )
+                    logger.info(
+                        "Zero-Disk pulling input file from MinIO (adaptive): bucket=%s, key=%s",
+                        minio_bucket, resolved_key
+                    )
+                    buf, size, mode = await asyncio.to_thread(
+                        self.minio_manager.acquire_adaptive_object, minio_bucket, resolved_key
+                    )
+                elif source_type == "local":
+                    source_path_str = fields.get("local_path") or fields.get("file_path") or minio_object_path
+                    source_path = Path(source_path_str)
+                    if not source_path.exists():
+                        raise FileNotFoundError(f"Local source file does not exist: {source_path}")
+                    buf = await asyncio.to_thread(open, source_path, "rb")
+                    size = source_path.stat().st_size
+                    mode = "local"
+                else:
+                    raise ValueError(f"Unsupported source_type: {source_type}")
+
+                try:
+                    buf.seek(0)
+                    header = buf.read(4)
+                    buf.seek(0)
+                    is_pdf = header.startswith(b"%PDF") or document_name.lower().endswith(".pdf")
+                    if is_pdf:
+                        pdf = await asyncio.to_thread(pypdfium2.PdfDocument, buf)
+                        try:
+                            total_doc_pages = len(pdf)
+                            selected_pages = parse_page_spec(pages_spec, total_doc_pages)
+                            total_selected = len(selected_pages)
+                            if total_selected == 0:
+                                raise ValueError(f"No valid pages found in {document_name} for spec '{pages_spec}'")
+
+                            await self.coordinator.init_job_state(
+                                request_id=request_id,
+                                total_pages=total_selected,
+                                document_name=document_name,
+                                callback_url=callback_url,
+                                webhook_secret=webhook_secret,
+                                create_zip=str(create_zip).lower(),
+                                priority=priority,
+                                staging_dir="",
+                            )
+
+                            target_ocr_stream = self.coordinator.get_ocr_task_stream(total_selected, priority)
+                            await self.coordinator.wait_for_backpressure(target_ocr_stream)
+
+                            pipeline_batch_size = max(1, self.settings.splitter_pipeline_batch_size)
+                            task_buffer = []
+
+                            for seq_idx, page_num in enumerate(selected_pages, start=1):
+                                if seq_idx % 10 == 0:
+                                    await asyncio.sleep(0)
+                                pdf_page = pdf[page_num - 1]
+                                png_bytes, t_split_page_ms = await asyncio.to_thread(
+                                    _render_page_to_png_bytes, pdf_page, render_scale
+                                )
+                                page_stem = f"page_{seq_idx:04d}"
+                                minio_key = f"{request_id}/01_original_pages/{page_stem}.png"
+                                await asyncio.to_thread(
+                                    self.minio_manager.put_object_bytes,
+                                    self.settings.minio_bucket_artifacts,
+                                    minio_key,
+                                    png_bytes,
+                                    "image/png",
+                                )
+                                del png_bytes
+
+                                ocr_task = {
+                                    "request_id": request_id,
+                                    "page_num": str(seq_idx),
+                                    "original_page_num": str(page_num),
+                                    "total_pages": str(total_selected),
+                                    "page_id": page_stem,
+                                    "staged_image_path": "",
+                                    "staged_output_dir": "",
+                                    "minio_page_bucket": self.settings.minio_bucket_artifacts,
+                                    "minio_page_key": minio_key,
+                                    "zero_disk": "true",
+                                    "save_figures": "true" if save_figures else "false",
+                                    "document_name": document_name,
+                                    "splitter_ms": str(t_split_page_ms),
+                                    "priority": priority,
+                                    "timestamp": f"{time.time():.6f}",
+                                }
+                                if include_figure_text is not None:
+                                    ocr_task["include_figure_text"] = str(include_figure_text).lower()
+                                if enable_hybrid_routing is not None:
+                                    ocr_task["enable_hybrid_routing"] = str(enable_hybrid_routing).lower()
+                                if save_visualizations is not None:
+                                    ocr_task["save_visualizations"] = str(save_visualizations).lower()
+
+                                if seq_idx == 1:
+                                    await self.coordinator.add_ocr_page_task(ocr_task, stream_name=target_ocr_stream)
+                                else:
+                                    task_buffer.append(ocr_task)
+                                    if len(task_buffer) >= pipeline_batch_size:
+                                        await self.coordinator.add_ocr_page_tasks_pipelined(task_buffer, stream_name=target_ocr_stream)
+                                        task_buffer.clear()
+
+                            if task_buffer:
+                                await self.coordinator.add_ocr_page_tasks_pipelined(task_buffer, stream_name=target_ocr_stream)
+                                task_buffer.clear()
+                        finally:
+                            pdf.close()
+                    else:
+                        # Single Image zero-disk
+                        buf.seek(0)
+                        raw_bytes = buf.read()
+                        page_stem = "page_0001"
+                        minio_key = f"{request_id}/01_original_pages/{page_stem}.png"
+                        await asyncio.to_thread(
+                            self.minio_manager.put_object_bytes,
+                            self.settings.minio_bucket_artifacts,
+                            minio_key,
+                            raw_bytes,
+                            "image/png",
+                        )
+                        del raw_bytes
+                        await self.coordinator.init_job_state(
+                            request_id=request_id,
+                            total_pages=1,
+                            document_name=document_name,
+                            callback_url=callback_url,
+                            webhook_secret=webhook_secret,
+                            create_zip=str(create_zip).lower(),
+                            priority=priority,
+                            staging_dir="",
+                        )
+                        target_ocr_stream = self.coordinator.get_ocr_task_stream(1, priority)
+                        ocr_task = {
+                            "request_id": request_id,
+                            "page_num": "1",
+                            "original_page_num": "1",
+                            "total_pages": "1",
+                            "page_id": page_stem,
+                            "staged_image_path": "",
+                            "staged_output_dir": "",
+                            "minio_page_bucket": self.settings.minio_bucket_artifacts,
+                            "minio_page_key": minio_key,
+                            "zero_disk": "true",
+                            "save_figures": "true" if save_figures else "false",
+                            "document_name": document_name,
+                            "splitter_ms": "0.0",
+                            "priority": priority,
+                            "timestamp": f"{time.time():.6f}",
+                        }
+                        if include_figure_text is not None:
+                            ocr_task["include_figure_text"] = str(include_figure_text).lower()
+                        if enable_hybrid_routing is not None:
+                            ocr_task["enable_hybrid_routing"] = str(enable_hybrid_routing).lower()
+                        if save_visualizations is not None:
+                            ocr_task["save_visualizations"] = str(save_visualizations).lower()
+                        await self.coordinator.add_ocr_page_task(ocr_task, stream_name=target_ocr_stream)
+                finally:
+                    buf.close()
+
+                await self.coordinator.ack_task(
+                    self.settings.stream_tasks_split,
+                    self.settings.group_splitter,
+                    message_id,
+                )
+                elapsed = (time.perf_counter() - t0) * 1000.0
+                logger.info("Splitter completed zero-disk task for %s in %.2fms", request_id, elapsed)
+                return True
+            except Exception as e:
+                logger.error("Zero-disk splitting error on %s: %s", request_id, e, exc_info=True)
+                await self._handle_split_failure(request_id, document_name, callback_url, webhook_secret, str(e), message_id)
+                return False
+
+        # 1. Initialize staging directory for request (Disk Fallback)
         req_dir = self.staging_manager.init_staging_dir(request_id)
         local_input_file = req_dir / "input" / document_name
 
@@ -283,22 +584,48 @@ class SplitterWorker:
                         staging_dir=str(req_dir),
                     )
 
+                    # Fair Queuing: determine appropriate stream (high, normal, bulk)
+                    target_ocr_stream = self.coordinator.get_ocr_task_stream(total_selected, priority)
+
+                    # Backpressure check before emitting pages
+                    bp_healthy = await self.coordinator.wait_for_backpressure(target_ocr_stream)
+                    if not bp_healthy:
+                        logger.warning(
+                            "Backpressure threshold active on %s (exceeded timeout). Proceeding with controlled fan-out.",
+                            target_ocr_stream
+                        )
+
                     logger.info(
-                        "Initialized job:%s (total_pages=%d). Streaming pages...",
-                        request_id, total_selected
+                        "Initialized job:%s (total_pages=%d, stream=%s). Streaming pages...",
+                        request_id, total_selected, target_ocr_stream
                     )
 
-                    # Streaming Fan-out loop with immediate page 1 dispatch & pipelined batching
+                    # Streaming Fan-out loop with immediate page 1 dispatch
                     pipeline_batch_size = max(1, self.settings.splitter_pipeline_batch_size)
                     task_buffer: List[Dict[str, Any]] = []
 
                     for seq_idx, page_num in enumerate(selected_pages, start=1):
+                        # Cooperative event-loop yield for long documents to keep worker responsive
+                        if seq_idx % 10 == 0:
+                            await asyncio.sleep(0)
+
                         pdf_page = pdf[page_num - 1]
                         page_stem = f"page_{seq_idx:04d}"
                         page_path = req_dir / "01_original_pages" / f"{page_stem}.png"
                         t_split_page_0 = time.perf_counter()
                         await asyncio.to_thread(_render_and_save_pdf_page, pdf_page, render_scale, page_path)
                         t_split_page_ms = round((time.perf_counter() - t_split_page_0) * 1000.0, 2)
+
+                        # Multi-node shared storage sync (MinIO)
+                        minio_key = f"{request_id}/01_original_pages/{page_stem}.png"
+                        if self.settings.storage_mode == "minio":
+                            await asyncio.to_thread(
+                                self.minio_manager.upload_file,
+                                bucket_name=self.settings.minio_bucket_artifacts,
+                                object_name=minio_key,
+                                local_path=page_path,
+                                content_type="image/png",
+                            )
 
                         # Prepare page task
                         ocr_task = {
@@ -309,24 +636,33 @@ class SplitterWorker:
                             "page_id": page_stem,
                             "staged_image_path": str(page_path),
                             "staged_output_dir": str(req_dir),
+                            "minio_page_bucket": self.settings.minio_bucket_artifacts,
+                            "minio_page_key": minio_key,
                             "save_figures": "true" if save_figures else "false",
                             "document_name": document_name,
                             "splitter_ms": str(t_split_page_ms),
+                            "priority": priority,
                             "timestamp": f"{time.time():.6f}",
                         }
+                        if include_figure_text is not None:
+                            ocr_task["include_figure_text"] = str(include_figure_text).lower()
+                        if enable_hybrid_routing is not None:
+                            ocr_task["enable_hybrid_routing"] = str(enable_hybrid_routing).lower()
+                        if save_visualizations is not None:
+                            ocr_task["save_visualizations"] = str(save_visualizations).lower()
 
                         if seq_idx == 1:
                             # Immediate dispatch for first page so Worker 2 starts without delay
-                            await self.coordinator.add_ocr_page_task(ocr_task)
+                            await self.coordinator.add_ocr_page_task(ocr_task, stream_name=target_ocr_stream)
                         else:
                             task_buffer.append(ocr_task)
                             if len(task_buffer) >= pipeline_batch_size:
-                                await self.coordinator.add_ocr_page_tasks_pipelined(task_buffer)
+                                await self.coordinator.add_ocr_page_tasks_pipelined(task_buffer, stream_name=target_ocr_stream)
                                 task_buffer.clear()
 
                     # Flush remaining buffered tasks
                     if task_buffer:
-                        await self.coordinator.add_ocr_page_tasks_pipelined(task_buffer)
+                        await self.coordinator.add_ocr_page_tasks_pipelined(task_buffer, stream_name=target_ocr_stream)
                         task_buffer.clear()
                 finally:
                     pdf.close()
@@ -350,6 +686,17 @@ class SplitterWorker:
                     staging_dir=str(req_dir),
                 )
 
+                target_ocr_stream = self.coordinator.get_ocr_task_stream(1, priority)
+                minio_key = f"{request_id}/01_original_pages/{page_stem}.png"
+                if self.settings.storage_mode == "minio":
+                    await asyncio.to_thread(
+                        self.minio_manager.upload_file,
+                        bucket_name=self.settings.minio_bucket_artifacts,
+                        object_name=minio_key,
+                        local_path=page_path,
+                        content_type="image/png",
+                    )
+
                 ocr_task = {
                     "request_id": request_id,
                     "page_num": "1",
@@ -358,12 +705,21 @@ class SplitterWorker:
                     "page_id": page_stem,
                     "staged_image_path": str(page_path),
                     "staged_output_dir": str(req_dir),
+                    "minio_page_bucket": self.settings.minio_bucket_artifacts,
+                    "minio_page_key": minio_key,
                     "save_figures": "true" if save_figures else "false",
                     "document_name": document_name,
                     "splitter_ms": str(t_split_img_ms),
+                    "priority": priority,
                     "timestamp": f"{time.time():.6f}",
                 }
-                await self.coordinator.add_ocr_page_task(ocr_task)
+                if include_figure_text is not None:
+                    ocr_task["include_figure_text"] = str(include_figure_text).lower()
+                if enable_hybrid_routing is not None:
+                    ocr_task["enable_hybrid_routing"] = str(enable_hybrid_routing).lower()
+                if save_visualizations is not None:
+                    ocr_task["save_visualizations"] = str(save_visualizations).lower()
+                await self.coordinator.add_ocr_page_task(ocr_task, stream_name=target_ocr_stream)
 
             # 4. Acknowledge task in stream:tasks:split
             await self.coordinator.ack_task(
@@ -381,59 +737,8 @@ class SplitterWorker:
 
         except Exception as exc:
             logger.error("Error processing split task %s (req=%s): %s", message_id, request_id, exc, exc_info=True)
-            # 1. Clean up staging directory immediately to prevent disk leaks
-            if request_id:
-                try:
-                    await asyncio.to_thread(self.staging_manager.cleanup_staging_dir, request_id)
-                except Exception:
-                    pass
-
-            # 2. Update job state to FAILED if request_id exists
-            if request_id:
-                try:
-                    await self.coordinator.redis.hset(
-                        f"job:{request_id}",
-                        mapping={"status": "FAILED", "error": str(exc), "finished_at": f"{time.time():.6f}"}
-                    )
-                    await self.coordinator.finalize_job_ttl(request_id)
-                except Exception:
-                    pass
-
-            # 3. If callback_url is provided, notify Backend immediately of failure
-            if callback_url:
-                try:
-                    err_payload = {
-                        "event": "ocr.document.completed",
-                        "request_id": request_id,
-                        "document_name": document_name,
-                        "status": "FAILED",
-                        "error": str(exc),
-                        "summary": {
-                            "total_pages": 0,
-                            "processed_pages": 0,
-                            "failed_pages": 0,
-                            "error_reason": str(exc),
-                        },
-                        "pages": [],
-                        "completed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                    }
-                    pooled_client = self._get_http_client(webhook_secret)
-                    await dispatch_webhook_callback(callback_url, err_payload, webhook_secret, client=pooled_client)
-                except Exception as wb_err:
-                    logger.warning("Failed to dispatch error webhook: %s", wb_err)
-
-            # 4. Route to DLQ
-            await self.coordinator.send_to_dead_letter(
-                original_stream=self.settings.stream_tasks_split,
-                message_id=message_id,
-                error_reason=str(exc),
-                payload=fields,
-            )
-            # 5. Acknowledge to clear from group PEL
-            await self.coordinator.ack_task(
-                self.settings.stream_tasks_split,
-                self.settings.group_splitter,
-                message_id,
+            await self._handle_split_failure(
+                request_id, document_name, callback_url, webhook_secret, str(exc), message_id, fields
             )
             return False
 

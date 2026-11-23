@@ -6,8 +6,12 @@ services:
     container_name: ocr_redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
-    command: redis-server --appendonly no --maxmemory 512mb --maxmemory-policy noeviction
+      - "${REDIS_BIND_ADDR:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
+    command: redis-server --appendonly yes --appendfsync everysec --save 900 1 --save 300 10 --save 60 10000 --maxmemory 512mb --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
+    networks:
+      - ocr_net
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -20,16 +24,72 @@ services:
     container_name: ocr_minio
     restart: unless-stopped
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${MINIO_BIND_ADDR:-127.0.0.1}:${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_BIND_ADDR:-127.0.0.1}:${MINIO_CONSOLE_PORT:-9001}:9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    entrypoint: ["/bin/sh", "-c"]
-    command: ["mkdir -p /data/ocr-inbound /data/ocr-artifacts && exec minio server /data --console-address :9001"]
+      # In production, recommend using Docker secrets with MINIO_ROOT_USER_FILE and MINIO_ROOT_PASSWORD_FILE
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_API_STALE_UPLOADS_EXPIRY: 24h
+      MINIO_API_STALE_UPLOADS_CLEANUP_INTERVAL: 6h
+    command: server /data --console-address :9001
+    volumes:
+      - minio_data:/data
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    networks:
+      - ocr_net
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:9000/minio/health/live"]
       interval: 5s
       timeout: 3s
       retries: 5
       start_period: 5s
+
+  minio-init:
+    image: docker.io/jumpserver/mc:latest
+    container_name: ocr_minio_init
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:
+      - ocr_net
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_ARTIFACTS_EXPIRE_DAYS: ${MINIO_ARTIFACTS_EXPIRE_DAYS:-1}
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        echo "Waiting for MinIO S3 API..."
+        until mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"; do
+          echo "MinIO S3 API not ready yet, retrying in 1s..."
+          sleep 1
+        done
+
+        echo "Ensuring bucket ocr-inbound exists..."
+        mc mb --ignore-existing local/ocr-inbound
+
+        echo "Ensuring bucket ocr-artifacts exists..."
+        mc mb --ignore-existing local/ocr-artifacts
+
+        echo "Applying ILM expiration rule on ocr-artifacts ($$MINIO_ARTIFACTS_EXPIRE_DAYS day(s))..."
+        mc ilm rule remove --all --force local/ocr-artifacts 2>/dev/null || true
+        mc ilm rule add --expire-days $$MINIO_ARTIFACTS_EXPIRE_DAYS local/ocr-artifacts
+
+        echo "Current ILM Rules on ocr-artifacts:"
+        mc ilm rule ls local/ocr-artifacts
+
+        echo "MinIO initialization complete."
+        exit 0
+
+volumes:
+  redis_data:
+  minio_data:
+
+networks:
+  ocr_net:
+    driver: bridge

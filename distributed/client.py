@@ -135,16 +135,121 @@ class DistributedOcrClient:
 
         return status
 
+    def submit_by_file_id(
+        self,
+        file_id: str,
+        webhook_url: str = "",
+        webhook_secret: str = "",
+        request_id: Optional[str] = None,
+        priority: str = "normal",
+        pages_spec: str = "all",
+        render_scale: float = 1.5,
+        save_figures: bool = True,
+        create_zip: bool = True,
+        include_figure_text: bool = True,
+        enable_hybrid_routing: bool = False,
+        save_visualizations: Optional[bool] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """
+        Submits an OCR job by file_id referencing an object in ocr-inbound bucket.
+        Backend Pull-by-ID contract: Only emits lightweight metadata to Redis Stream.
+        """
+        import redis
+        if not request_id:
+            request_id = f"req_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+
+        opts = options or {}
+        prio = opts.get("priority", priority)
+
+        payload = {
+            "request_id": request_id,
+            "file_id": file_id,
+            "document_name": Path(file_id).name or "document.pdf",
+            "source_type": "minio",
+            "zero_disk": "true" if self.settings.zero_disk_mode else "false",
+            "minio_bucket": self.settings.minio_bucket_inbound,
+            "callback_url": webhook_url,
+            "webhook_url": webhook_url,
+            "webhook_secret": webhook_secret,
+            "priority": prio,
+            "pages_spec": pages_spec,
+            "render_scale": str(render_scale),
+            "save_figures": "true" if save_figures else "false",
+            "create_zip": "true" if create_zip else "false",
+            "include_figure_text": "true" if include_figure_text else "false",
+            "enable_hybrid_routing": "true" if enable_hybrid_routing else "false",
+            "timestamp": f"{time.time():.6f}",
+        }
+        if save_visualizations is not None:
+            payload["save_visualizations"] = "true" if save_visualizations else "false"
+        elif "save_visualizations" in opts:
+            payload["save_visualizations"] = "true" if opts["save_visualizations"] else "false"
+
+        if hasattr(self, "redis_client") and self.redis_client is not None:
+            self.redis_client.xadd(self.settings.stream_tasks_split, payload)
+        else:
+            r = redis.Redis(
+                host=self.settings.redis_host,
+                port=self.settings.redis_port,
+                db=self.settings.redis_db,
+                password=self.settings.redis_password or None,
+                decode_responses=True,
+            )
+            r.xadd(self.settings.stream_tasks_split, payload)
+            r.close()
+
+        logger.info("Submitted file_id %s (req=%s) to %s", file_id, request_id, self.settings.stream_tasks_split)
+        return request_id
+
+    def submit_job_in_memory(
+        self,
+        file_bytes: bytes,
+        file_name: str,
+        priority: str = "normal",
+        pages_spec: str = "all",
+        render_scale: float = 1.5,
+        save_figures: bool = True,
+        create_zip: bool = True,
+        include_figure_text: bool = True,
+        enable_hybrid_routing: bool = False,
+        save_visualizations: Optional[bool] = None,
+        request_id: Optional[str] = None,
+    ) -> str:
+        """
+        Tiện ích gửi job OCR từ bộ nhớ RAM (bytes) đồng bộ cho Streamlit Web UI và CLI.
+        Tự động upload lên bucket ocr-inbound và phát lệnh qua submit_by_file_id.
+        """
+        if not request_id:
+            request_id = f"req_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+        minio_obj_key = f"uploads/{request_id}/{file_name}"
+        self.minio_manager.upload_bytes(self.settings.minio_bucket_inbound, minio_obj_key, file_bytes)
+        return self.submit_by_file_id(
+            file_id=minio_obj_key,
+            priority=priority,
+            pages_spec=pages_spec,
+            render_scale=render_scale,
+            save_figures=save_figures,
+            create_zip=create_zip,
+            request_id=request_id,
+            include_figure_text=include_figure_text,
+            enable_hybrid_routing=enable_hybrid_routing,
+            save_visualizations=save_visualizations,
+        )
+
     async def submit_document(
         self,
         document_input: Union[str, Path, bytes],
         document_name: str,
         pages_spec: str = "all",
-        render_scale: float = 2.0,
+        render_scale: float = 1.5,
         save_figures: bool = True,
         create_zip: bool = True,
         priority: str = "normal",
         request_id: Optional[str] = None,
+        include_figure_text: bool = True,
+        enable_hybrid_routing: bool = False,
+        save_visualizations: Optional[bool] = None,
     ) -> str:
         """
         Uploads document to MinIO inbound bucket and dispatches task to stream:tasks:split.
@@ -192,11 +297,22 @@ class DistributedOcrClient:
             "render_scale": str(render_scale),
             "save_figures": "true" if save_figures else "false",
             "create_zip": "true" if create_zip else "false",
+            "include_figure_text": "true" if include_figure_text else "false",
+            "enable_hybrid_routing": "true" if enable_hybrid_routing else "false",
             "timestamp": f"{time.time():.6f}",
         }
+        if save_visualizations is not None:
+            task_payload["save_visualizations"] = "true" if save_visualizations else "false"
         await self.coordinator.add_split_task(task_payload)
         logger.info("Submitted document %s as %s to stream:tasks:split", document_name, request_id)
         return request_id
+
+    async def get_job_status(self, request_id: str) -> Dict[str, Any]:
+        """
+        Public programmatic interface matching GET /jobs/{id}.
+        Retrieves real-time execution state, page counts, artifacts, and summary telemetry.
+        """
+        return await self.poll_job_status(request_id)
 
     async def poll_job_status(self, request_id: str) -> Dict[str, Any]:
         """
@@ -272,6 +388,10 @@ class DistributedOcrClient:
             "status": status,
             "postprocess_status": postprocess_status,
             "document_name": job.get("document_name", ""),
+            "priority": job.get("priority", "normal"),
+            "artifacts_ready": job.get("artifacts_ready") == "true",
+            "created_at": job.get("created_at", ""),
+            "finished_at": job.get("finished_at", ""),
             "total_pages": total_pages,
             "completed_pages": completed_pages,
             "failed_pages": failed_pages,
@@ -335,6 +455,8 @@ class DistributedOcrClient:
         out_root = Path(output_dir)
         target_dir = (out_root / doc_stem) if doc_stem else (out_root / request_id)
         target_dir.mkdir(parents=True, exist_ok=True)
+        for sub in ("01_original_pages", "02_annotated_boxes", "03_extracted_figures", "04_extracted_text"):
+            (target_dir / sub).mkdir(parents=True, exist_ok=True)
 
         prefix = f"{request_id}/"
         downloaded = self.minio_manager.download_directory(
@@ -392,6 +514,18 @@ class DistributedOcrClient:
             except Exception:
                 pass
 
+            # Original image (optional, enables layout overlay toggle in Web UI)
+            original_bgr = None
+            try:
+                orig_bytes = self.minio_manager.get_bytes(
+                    self.settings.minio_bucket_artifacts,
+                    f"{request_id}/01_original_pages/{p_id}.png",
+                )
+                orig_arr = np.frombuffer(orig_bytes, np.uint8)
+                original_bgr = cv2.imdecode(orig_arr, cv2.IMREAD_COLOR)
+            except Exception:
+                pass
+
             # Annotated image
             annotated_rgb = None
             try:
@@ -417,6 +551,10 @@ class DistributedOcrClient:
             figures = []
             for fig in page_meta.get("figures", []):
                 fig_dict = dict(fig)
+                if "associated_text_lines" not in fig_dict:
+                    fig_dict["associated_text_lines"] = [
+                        {"text": t} for t in (fig.get("ocr_text_inside") or [])
+                    ]
                 f_name = fig.get("file_name") or fig.get("figure_id", "")
                 if f_name and not f_name.endswith(".png"):
                     f_name = f"{f_name}.png"
@@ -446,16 +584,26 @@ class DistributedOcrClient:
             if num_boxes is None:
                 num_boxes = page_meta.get("boxes_count", len(page_meta.get("text_blocks", [])))
 
+            inv_det = bool(page_meta.get("inversion_detected", False))
+            inv_cor = bool(page_meta.get("inversion_corrected", False))
+            inv_rat = float(page_meta.get("inversion_ratio", 0.0))
+
             pages_list.append({
                 "page_num": p_idx,
                 "page_id": p_id,
                 "text": text_str,
+                "original_image": original_bgr,
                 "annotated_rgb": annotated_rgb,
                 "annotated_image": annotated_rgb,
                 "figures": figures,
                 "num_boxes": num_boxes,
                 "boxes_count": num_boxes,
                 "text_blocks": page_meta.get("text_blocks", []),
+                "layout_blocks": page_meta.get("layout_blocks", []),
+                "inversion_suspected": inv_det,
+                "inversion_detected": inv_det,
+                "inversion_corrected": inv_cor,
+                "inversion_ratio": inv_rat,
                 "char_count": page_meta.get("char_count", len(text_str)),
                 "word_count": page_meta.get("word_count", len(text_str.split())),
                 "viet_ratio": page_meta.get("viet_char_ratio", 1.0) * 100.0 if page_meta.get("viet_char_ratio", 1.0) <= 1.0 else page_meta.get("viet_char_ratio", 100.0),

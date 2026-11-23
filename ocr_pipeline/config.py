@@ -22,7 +22,7 @@ def detect_hardware_profile() -> Dict[str, int]:
     - Đọc các biến môi trường ghi đè từ .env hoặc os.environ nếu người dùng muốn chỉnh tay.
     - Nếu phát hiện máy có 4 nhân vật lý / 8 luồng logic (như Intel Core i5-10310U):
         Tự động áp dụng Điểm Ngọt thực nghiệm đã nghiên cứu:
-        det_threads = 6, ori_threads = 4, layout_threads = 4, torch_threads = 4.
+        det_threads = 4, ori_threads = 4, layout_threads = 4, torch_threads = 4.
     - Nếu chạy trên máy khác (2 nhân, 6 nhân, 8 nhân, 16 nhân...):
         Tự động tính toán số luồng an toàn theo số nhân vật lý & luồng logic thực tế:
         torch_threads = min(max(1, physical_cores), 8)
@@ -36,8 +36,8 @@ def detect_hardware_profile() -> Dict[str, int]:
     physical_cores = min(max(1, physical_cores), logical_cores)
 
     if physical_cores == 4 and logical_cores == 8:
-        # Điểm ngọt tối ưu tuyệt đối cho máy 4C/8T
-        det_threads = 6
+        # Điểm ngọt tối ưu thực nghiệm thực tế cho máy 4C/8T (det_threads=4 nhanh hơn +41ms so với 6 và tránh thermal throttling)
+        det_threads = 4
         ori_threads = 4
         layout_threads = 4
         torch_threads = 4
@@ -131,7 +131,8 @@ class OcrConfig:
     min_w: int = 18
     min_area: int = 200
     max_aspect_ratio: float = 40.0
-    min_contrast_std: float = 10.0  # Lọc vùng nền đồng nhất không chứa nét chữ
+    max_inv_aspect_ratio: float = 10.0  # Lọc vệt gấp gáy sách dọc hoặc đường kẻ dọc mảnh (h / w > 10.0)
+    min_contrast_std: float = 5.0  # Lọc vùng nền đồng nhất (hạ từ 10.0 xuống 5.0 theo Stage 1 Gate để bảo vệ chữ in mờ/nền màu)
     filter_page_borders: bool = True  # Lọc các dòng footer (số trang) / header rác
     footer_zone_pct: float = 0.93  # Boxes với ymin > 93% chiều cao trang
     header_zone_pct: float = 0.03  # Boxes với ymax < 3% chiều cao trang
@@ -140,17 +141,31 @@ class OcrConfig:
     vietocr_model_name: str = "vgg_seq2seq"
     beamsearch: bool = False  # Dùng greedy search để tối đa tốc độ trên CPU
     max_seq_length: int = 128  # Khóa cứng 128 theo H2.6 (Audit Report) bảo toàn các câu dài
+    enable_hybrid_routing: bool = field(default_factory=lambda: _read_env_bool(["OCR_ENABLE_HYBRID_ROUTING", "ENABLE_HYBRID_ROUTING"], False))  # Định tuyến khối algorithm sang Latin CTC Recognizer (Giai đoạn 3)
 
     # 5. Post-processing
-    max_repeat: int = 2  # Dập tắt các chuỗi lặp n-gram >= 2 lần
+    max_repeat: int = 3  # Dập tắt các chuỗi lặp n-gram >= 3 lần (bảo vệ từ láy 2 từ: dần dần, ngày ngày)
     ngram_sizes: Tuple[int, ...] = (1, 2, 3)
+    enable_binary_filter: bool = field(default_factory=lambda: _read_env_bool(["OCR_ENABLE_BINARY_FILTER", "ENABLE_BINARY_FILTER"], False))
+    enable_question_to_dash: bool = field(default_factory=lambda: _read_env_bool(["OCR_ENABLE_QUESTION_TO_DASH", "ENABLE_QUESTION_TO_DASH"], False))
 
-    # 6. PDF Rendering
-    render_scale: float = field(default_factory=lambda: _read_env_float(["OCR_RENDER_SCALE", "RENDER_SCALE"], 2.0))
+    # 5b. Dual Export Mode (Mục 1.3: Chữ trong hình ảnh / UI Screenshots)
+    include_figure_text: bool = field(default_factory=lambda: _read_env_bool(["OCR_INCLUDE_FIGURE_TEXT", "INCLUDE_FIGURE_TEXT"], True))
 
-    # 7. Inversion Detection (Heuristic Fallback siêu nhẹ)
-    inversion_detect_threshold: float = 0.70  # Ngưỡng tỷ lệ ký tự Vi hợp lệ
-    inversion_auto_correct: bool = True  # Tự động xoay 180 độ và re-run khi phát hiện lật
+    # 6. PDF Rendering (Chuẩn hóa 1.5x theo Gate Benchmark Mục 1.2, đồng bộ 100% với worker_splitter.py)
+    render_scale: float = field(default_factory=lambda: _read_env_float(["OCR_RENDER_SCALE", "RENDER_SCALE"], 1.5))
+
+    # 7. Inversion Detection & Page-Level Orientation Voting (Mục 1.5: Độc lập Ngôn ngữ - Điều 1.4)
+    inversion_voting_threshold: float = field(default_factory=lambda: _read_env_float(["OCR_INVERSION_VOTING_THRESHOLD", "INVERSION_VOTING_THRESHOLD"], 0.50))  # Ngưỡng tỷ lệ hộp 180° từ PP-LCNet để kết luận trang bị lật ngược
+    inversion_detect_threshold: float = 0.50  # Tương thích ngược (alias cho inversion_voting_threshold)
+    inversion_auto_correct: bool = field(default_factory=lambda: _read_env_bool(["OCR_INVERSION_AUTO_CORRECT", "INVERSION_AUTO_CORRECT"], True))  # Tự động xoay 180 độ ở cấp trang và re-run khi PP-LCNet xác nhận lật ngược
+    enable_page_orientation_consensus: bool = field(default_factory=lambda: _read_env_bool(["OCR_PAGE_ORIENTATION_CONSENSUS", "PAGE_ORIENTATION_CONSENSUS"], True))  # Sử dụng đồng thuận hướng mức trang chống lật nhầm dòng đơn lẻ
+
+    # 7b. Chặn Ảo giác Lặp Suy Biến Giải Mã (Autoregressive Decoder Anti-Hallucination - Mục 1.5)
+    enable_anti_hallucination: bool = field(default_factory=lambda: _read_env_bool(["OCR_ENABLE_ANTI_HALLUCINATION", "ENABLE_ANTI_HALLUCINATION"], True))  # Bật phát hiện và dập tắt suy biến giải mã độc lập miền
+    hallucination_density_alpha: float = field(default_factory=lambda: _read_env_float(["OCR_HALLUCINATION_DENSITY_ALPHA", "HALLUCINATION_DENSITY_ALPHA"], 3.6))  # Ngưỡng mật độ ký tự theo tỷ lệ khung hình (N_chars > alpha * AR)
+    hallucination_min_prob: float = 0.40  # Ngưỡng độ tự tin trung bình decoder kích hoạt kiểm tra suy biến
+    hallucination_noise_prob: float = 0.35  # Ngưỡng độ tự tin cực thấp kết hợp dị thường hình học để loại bỏ hộp icon đồ họa
 
     # 8. Bóc tách Bố cục & Hình ảnh (DocLayout Nhánh B)
     doclayout_model_path: str = "models/pp-doclayout-s.onnx"
@@ -161,6 +176,7 @@ class OcrConfig:
     layout_score_threshold: float = field(default_factory=lambda: _read_env_float(["OCR_LAYOUT_THRESHOLD", "LAYOUT_THRESHOLD"], 0.40))
     layout_merge_bboxes_mode: str = "large"  # Chế độ gộp hộp: 'large' (IoM >= 0.5), 'union', 'none'
     layout_filter_large_image: bool = True  # Lọc ảnh ảo chiếm toàn trang (>=93% dọc hoặc >=82% ngang)
+    enable_layout_guided_sorting: bool = field(default_factory=lambda: _read_env_bool(["OCR_ENABLE_LAYOUT_GUIDED_SORTING", "ENABLE_LAYOUT_GUIDED_SORTING"], True))  # Sắp xếp thứ tự đọc 2 tầng theo khối layout (Mục 1.4)
 
     def __post_init__(self):
         # Đồng bộ hai chiều giữa figures_dir và save_cropped_images_dir khi khởi tạo
@@ -168,6 +184,9 @@ class OcrConfig:
             self.save_cropped_images_dir = self.figures_dir
         else:
             self.figures_dir = self.save_cropped_images_dir
+
+        # Ghi nhận cờ bypass khi enable_figure_extraction được truyền False tường minh
+        self._figure_extraction_explicitly_disabled: bool = (self.enable_figure_extraction is False)
 
         # Đồng bộ hai chiều giữa save_figures và enable_figure_extraction khi khởi tạo
         if self.enable_figure_extraction is None:
